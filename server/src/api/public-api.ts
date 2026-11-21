@@ -1,7 +1,9 @@
 import {
   BadRequestException, Body, ConflictException, Controller, Delete, Get, Headers, HttpCode, HttpException, Injectable,
   NotFoundException, Param, ParseIntPipe, Post, Query, Req, ServiceUnavailableException, UnauthorizedException, UnprocessableEntityException,
+  UploadedFiles, UseInterceptors,
 } from '@nestjs/common';
+import { AnyFilesInterceptor } from '@nestjs/platform-express';
 import type { Request } from 'express';
 import { createHash, randomBytes } from 'crypto';
 import { Db } from '../db/db.service';
@@ -10,6 +12,7 @@ import { SettingsService } from '../settings/settings.service';
 import { NumberRow } from '../numbers/numbers.service';
 import { effectiveCap } from '../numbers/warmup';
 import { normalizePhone, toChatId } from '../common/phone';
+import { ApiMediaService, ImageInput, MAX_CAPTION, MAX_IMAGE_BYTES } from './api-media';
 
 const hash = (key: string) => createHash('sha256').update(key).digest('hex');
 const fail = (status: number, error: string, message: string) => new HttpException({ error, message }, status);
@@ -20,7 +23,7 @@ interface KeyRow { id: number; name: string; prefix: string; created_at: Date; l
 @Injectable()
 export class ApiService {
   private hits = new Map<number, number[]>();
-  constructor(private readonly db: Db, private readonly settings: SettingsService) {}
+  constructor(private readonly db: Db, private readonly settings: SettingsService, private readonly media: ApiMediaService) {}
 
   // ---------- keys (managed from Settings → API) ----------
   keys() {
@@ -50,7 +53,7 @@ export class ApiService {
 
   recent() {
     return this.db.query(
-      `select m.id, m.phone, m.status, m.error, m.created_at, m.sent_at, m.client_ref, k.name as key_name, n.label as number_label
+      `select m.id, m.phone, m.status, m.error, m.created_at, m.sent_at, m.client_ref, m.media_id, k.name as key_name, n.label as number_label
        from messages m left join api_keys k on k.id = m.api_key_id left join wa_numbers n on n.id = m.number_id
        where m.api_key_id is not null order by m.id desc limit 50`);
   }
@@ -126,11 +129,13 @@ export class ApiService {
     return scored[0].r;
   }
 
-  async send(key: KeyRow, b: { phone?: unknown; mobile?: unknown; to?: unknown; message?: unknown; text?: unknown; body?: unknown; number?: unknown; from?: unknown; ref?: unknown; client_ref?: unknown }) {
-    const rawText = b?.message ?? b?.text ?? b?.body;
+  async send(key: KeyRow, b: ImageInput & { phone?: unknown; mobile?: unknown; to?: unknown; message?: unknown; text?: unknown; body?: unknown; caption?: unknown; number?: unknown; from?: unknown; ref?: unknown; client_ref?: unknown }) {
+    const rawText = b?.message ?? b?.text ?? b?.body ?? b?.caption;
     const text = typeof rawText === 'string' ? rawText.replace(/\r\n/g, '\n').trim() : '';
-    if (!text) throw fail(400, 'message_required', '"message" (or "text") is required (WhatsApp formatting like *bold* and _italic_ works)');
+    const withImage = ApiMediaService.has(b ?? {});
+    if (!text && !withImage) throw fail(400, 'message_required', '"message" (or "text") is required, unless you send an image (WhatsApp formatting like *bold* and _italic_ works)');
     if (text.length > MAX_TEXT) throw fail(400, 'message_too_long', `"message" can be at most ${MAX_TEXT} characters`);
+    if (withImage && text.length > MAX_CAPTION) throw fail(400, 'caption_too_long', `With an image, "message" becomes its caption and can be at most ${MAX_CAPTION} characters`);
 
     const rawPhone = b?.phone ?? b?.mobile ?? b?.to;
     const phone = normalizePhone(rawPhone);
@@ -152,10 +157,11 @@ export class ApiService {
     // Pick sender number (smart load balancing across any available number if not explicitly specified)
     const senderSel = b?.from ?? b?.number;
     const n = await this.pickNumber(senderSel);
+    const image = withImage ? await this.media.resolve(b) : null;
     const row = await this.db.one<{ id: number }>(
-      `insert into messages(number_id, fixed_number, chat_id, phone, recipient, body, priority, api_key_id, client_ref)
-       values ($1,true,$2,$3,$4,$5,10,$6,$7) on conflict do nothing returning id`,
-      [n.id, toChatId(phone), phone, `API · ${key.name}`, text, key.id, ref]);
+      `insert into messages(number_id, fixed_number, chat_id, phone, recipient, body, priority, api_key_id, client_ref, media_id)
+       values ($1,true,$2,$3,$4,$5,10,$6,$7,$8) on conflict do nothing returning id`,
+      [n.id, toChatId(phone), phone, `API · ${key.name}`, text, key.id, ref, image?.id ?? null]);
     if (!row) { // same ref sent twice at the same moment
       const dup = await this.db.one<{ id: number }>('select id from messages where api_key_id=$1 and client_ref=$2', [key.id, ref]);
       return { ...(await this.status(key, dup!.id)), duplicate: true };
@@ -167,14 +173,23 @@ export class ApiService {
 
   async status(key: KeyRow, id: number) {
     const m = await this.db.one<any>(
-      `select m.id, m.status, m.error, m.phone, m.client_ref, m.created_at, m.sent_at, m.ack_at, n.id as number_id, n.label, n.phone as number_phone
-       from messages m left join wa_numbers n on n.id = m.number_id where m.id=$1 and m.api_key_id=$2`, [id, key.id]);
+      `select m.id, m.status, m.error, m.phone, m.client_ref, m.created_at, m.sent_at, m.ack_at, n.id as number_id, n.label, n.phone as number_phone,
+              f.id as image_id, f.filename as image_filename
+       from messages m left join wa_numbers n on n.id = m.number_id left join media f on f.id = m.media_id where m.id=$1 and m.api_key_id=$2`, [id, key.id]);
     if (!m) throw fail(404, 'message_not_found', 'No message with this id for this key');
     return {
       id: Number(m.id), status: m.status, error: m.error ?? null, phone: m.phone, ref: m.client_ref ?? null,
       from: m.number_id ? { id: m.number_id, label: m.label, phone: m.number_phone } : null,
+      image: m.image_id ? { id: m.image_id, filename: m.image_filename } : null,
       created_at: m.created_at, sent_at: m.sent_at, delivered_at: ['delivered', 'read'].includes(m.status) ? m.ack_at : null,
     };
+  }
+
+  /** Upload once, then send to many with "image_id". */
+  async upload(b: ImageInput) {
+    if (!ApiMediaService.has(b)) throw fail(400, 'image_required', 'Send the image as a file upload (field "image"), "image_url" or base64 "image"');
+    const m = await this.media.resolve(b);
+    return { image_id: m.id, filename: m.filename, mimetype: m.mimetype, size_bytes: m.size_bytes, reused: m.reused };
   }
 
   async activeNumbers() {
@@ -189,14 +204,38 @@ export class ApiService {
   }
 }
 
-/** Public API & Webhooks — authenticated with an API key / token. */
+const UPLOAD = AnyFilesInterceptor({ limits: { fileSize: MAX_IMAGE_BYTES, files: 1 } });
+/** Query + JSON/form fields, plus an uploaded file (multipart field "image" or "file"). */
+const payloadOf = (req: Request, b: any, files?: Express.Multer.File[]) => {
+  const f = files?.[0];
+  return { ...(req.query as Record<string, any>), ...(b ?? {}), ...(f ? { file: { buffer: f.buffer, originalname: f.originalname } } : {}) };
+};
+
+/** Public API & Webhooks — authenticated with an API key / token. Text, or an image with an optional caption. */
 @Controller('v1')
 export class PublicApiController {
   constructor(private readonly api: ApiService) {}
 
   @Public()
+  @Post('media')
+  @UseInterceptors(UPLOAD)
+  async upload(
+    @Headers('authorization') auth: string | undefined,
+    @Headers('x-api-key') x: string | undefined,
+    @Query('token') token: string | undefined,
+    @Query('api_key') apiKey: string | undefined,
+    @Req() req: Request,
+    @Body() b: any,
+    @UploadedFiles() files?: Express.Multer.File[],
+  ) {
+    await this.api.authenticate(auth, x, token || apiKey);
+    return this.api.upload(payloadOf(req, b, files));
+  }
+
+  @Public()
   @Post('messages')
   @HttpCode(202)
+  @UseInterceptors(UPLOAD)
   async send(
     @Headers('authorization') auth: string | undefined,
     @Headers('x-api-key') x: string | undefined,
@@ -204,14 +243,16 @@ export class PublicApiController {
     @Query('api_key') apiKey: string | undefined,
     @Req() req: Request,
     @Body() b: any,
+    @UploadedFiles() files?: Express.Multer.File[],
   ) {
-    const payload = { ...(req.query as Record<string, any>), ...(b ?? {}) };
+    const payload = payloadOf(req, b, files);
     return this.api.send(await this.api.authenticate(auth, x, token || apiKey), payload);
   }
 
   @Public()
   @Post('webhook')
   @HttpCode(202)
+  @UseInterceptors(UPLOAD)
   async webhook(
     @Headers('authorization') auth: string | undefined,
     @Headers('x-api-key') x: string | undefined,
@@ -219,14 +260,16 @@ export class PublicApiController {
     @Query('api_key') apiKey: string | undefined,
     @Req() req: Request,
     @Body() b: any,
+    @UploadedFiles() files?: Express.Multer.File[],
   ) {
-    const payload = { ...(req.query as Record<string, any>), ...(b ?? {}) };
+    const payload = payloadOf(req, b, files);
     return this.api.send(await this.api.authenticate(auth, x, token || apiKey), payload);
   }
 
   @Public()
   @Post('webhook/send')
   @HttpCode(202)
+  @UseInterceptors(UPLOAD)
   async webhookSend(
     @Headers('authorization') auth: string | undefined,
     @Headers('x-api-key') x: string | undefined,
@@ -234,8 +277,9 @@ export class PublicApiController {
     @Query('api_key') apiKey: string | undefined,
     @Req() req: Request,
     @Body() b: any,
+    @UploadedFiles() files?: Express.Multer.File[],
   ) {
-    const payload = { ...(req.query as Record<string, any>), ...(b ?? {}) };
+    const payload = payloadOf(req, b, files);
     return this.api.send(await this.api.authenticate(auth, x, token || apiKey), payload);
   }
 

@@ -4,11 +4,13 @@ import { Badge, Card, Field, Modal, statusTone, useLoad, useToast } from '../../
 import { Phone } from '../../components/phone';
 
 const ERRORS: [number, string, string][] = [
-  [400, 'invalid_phone · message_required · message_too_long', 'Fix the request'],
+  [400, 'invalid_phone · message_required · message_too_long · caption_too_long · invalid_image · invalid_image_url', 'Fix the request'],
   [401, 'missing_api_key · invalid_api_key', 'Check the key (or it was revoked)'],
-  [404, 'number_not_found', 'The "number" you passed is not in GCM Notified'],
+  [404, 'number_not_found · image_not_found', 'The "number" or "image_id" you passed is not in GCM Notified'],
   [409, 'number_not_active · number_paused · opted_out', 'Pick another number / the person replied STOP'],
-  [422, 'not_on_whatsapp', 'The phone is not on WhatsApp'],
+  [413, 'image_too_large', 'Images can be at most 5 MB'],
+  [415, 'unsupported_image_type', 'Send a JPG, PNG or WEBP image'],
+  [422, 'not_on_whatsapp · image_download_failed', 'The phone is not on WhatsApp / your image_url could not be downloaded'],
   [429, 'rate_limited', 'Too many requests this minute'],
   [503, 'no_active_number', 'No current active number — connect one in Numbers'],
 ];
@@ -88,14 +90,36 @@ export function ApiTab({ perMinute, onPerMinute }: { perMinute: number; onPerMin
             <thead><tr><th className="w-28">Field</th><th>Meaning</th></tr></thead>
             <tbody>
               <tr><td className="font-mono text-xs">phone / mobile</td><td>Required. Recipient mobile in any format (98765 43210, +91…, 0…). Other countries with country code.</td></tr>
-              <tr><td className="font-mono text-xs">message / text</td><td>Required, up to 4096 characters. WhatsApp formatting: <code>*bold*</code> <code>_italic_</code> <code>~strike~</code> <code>```mono```</code>, new lines with <code>\n</code>.</td></tr>
+              <tr><td className="font-mono text-xs">message / text</td><td>Up to 4096 characters (required unless you send an image). WhatsApp formatting: <code>*bold*</code> <code>_italic_</code> <code>~strike~</code> <code>```mono```</code>, new lines with <code>\n</code>. With an image it becomes the caption, up to 1024 characters.</td></tr>
+              <tr><td className="font-mono text-xs">image_url</td><td>Optional. A public link to a JPG, PNG or WEBP image (max 5 MB); GCM Notified downloads it.</td></tr>
+              <tr><td className="font-mono text-xs">image</td><td>Optional. The image itself as base64 or a <code>data:image/…;base64,</code> URL — or upload it as a file in a <code>multipart/form-data</code> request (field <code>image</code>).</td></tr>
+              <tr><td className="font-mono text-xs">image_id</td><td>Optional. An image uploaded earlier with <code>POST /api/v1/media</code> — upload once, send to many.</td></tr>
               <tr><td className="font-mono text-xs">number / from</td><td>Optional. If omitted, smart load balancing chooses the best available active number under daily cap.</td></tr>
               <tr><td className="font-mono text-xs">ref</td><td>Optional. Idempotency reference for your message to prevent duplicate sends on retries.</td></tr>
             </tbody>
           </table>
+          <p className="pt-2 font-medium text-slate-800">Sending an image</p>
+          <p className="text-slate-600">Add an image with one of <code>image_url</code>, <code>image</code> or <code>image_id</code>; the message text becomes its caption. The same picture is stored once however many parents get it, and removed 30 days after it was last sent.</p>
+          <Code>{`curl -X POST ${base}/messages \\
+  -H "Authorization: Bearer autosend_YOUR_API_KEY" \\
+  -H "Content-Type: application/json" \\
+  -d '{
+    "phone": "9876543210",
+    "image_url": "https://example.com/annual-day-invite.jpg",
+    "message": "Dear Parent, you are invited to our *Annual Day* on 15 December."
+  }'`}</Code>
+          <p className="text-slate-600">Or upload the file directly:</p>
+          <Code>{`curl -X POST ${base}/messages \\
+  -H "Authorization: Bearer autosend_YOUR_API_KEY" \\
+  -F phone=9876543210 \\
+  -F "message=Report card for Term 1" \\
+  -F image=@report-card.jpg`}</Code>
+          <p className="text-slate-600">Sending one picture to many parents? Upload it once and pass <code>image_id</code> in each message:</p>
+          <Code>{`curl -X POST ${base}/media -H "Authorization: Bearer autosend_YOUR_API_KEY" -F image=@circular.png
+→ { "image_id": 57, "filename": "circular.png", "mimetype": "image/png", "size_bytes": 182344, "reused": false }`}</Code>
           <p className="text-slate-600">Answer (<b>202</b>): the message is queued and goes out within seconds, with the number's safe pacing. Check it with <code>GET /api/v1/messages/&lt;id&gt;</code>:</p>
           <Code>{`{ "id": 1234, "status": "queued", "phone": "919876543210", "ref": null,
-  "from": { "id": 2, "label": "School office", "phone": "91…" },
+  "from": { "id": 2, "label": "School office", "phone": "91…" }, "image": null,
   "created_at": "…", "sent_at": null, "delivered_at": null }`}</Code>
           <p className="text-xs text-slate-500">Status moves queued → sent → delivered → read (or failed / skipped with an <code>error</code>). People who replied STOP are refused. API messages ignore quiet hours — your system decides when to send.</p>
           <table className="table">
@@ -116,7 +140,7 @@ export function ApiTab({ perMinute, onPerMinute }: { perMinute: number; onPerMin
               <tr key={m.id}>
                 <td className="text-xs text-slate-500">{fmtDate(m.created_at)}</td>
                 <td className="text-xs">{m.key_name}{m.client_ref && <span className="ml-1 text-slate-400">#{m.client_ref}</span>}</td>
-                <td><Phone value={m.phone} /></td>
+                <td><Phone value={m.phone} />{m.media_id && <a href={`/api/media/${m.media_id}`} target="_blank" rel="noreferrer" className="ml-1.5 text-xs text-brand-700 hover:underline" title="Sent with an image">🖼 image</a>}</td>
                 <td className="text-xs">{m.number_label}</td>
                 <td><Badge tone={statusTone(m.status)}>{m.status}</Badge>{m.error && <div className="mt-0.5 text-xs text-slate-500">{m.error}</div>}</td>
               </tr>))}</tbody>

@@ -14,7 +14,7 @@ async function bootstrap() {
   app.useLogger(new Logger());
   app.set('trust proxy', 1);
   app.use(cookieParser());
-  app.useBodyParser('json', { limit: '2mb' });
+  app.useBodyParser('json', { limit: '8mb' });   // room for a 5 MB base64 image on the public API
   app.setGlobalPrefix('api');
   app.enableShutdownHooks();
 

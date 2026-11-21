@@ -21,7 +21,7 @@ export class MediaController {
   constructor(private readonly db: Db) {}
 
   @Get()
-  list() { return this.db.query('select id, filename, mimetype, size_bytes, created_at from media order by id desc limit 200'); }
+  list() { return this.db.query(`select id, filename, mimetype, size_bytes, created_at from media where source <> 'api' order by id desc limit 200`); }
 
   @Post()
   @UseInterceptors(FileInterceptor('file', { limits: { fileSize: 16 * 1024 * 1024 } }))
