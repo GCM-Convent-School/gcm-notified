@@ -36,6 +36,7 @@ export interface AppSettings {
   oneClick: { marks: { template: string }; fees: { template: string } };
   marksReport: MarksReportSettings;    // Daily Marks Report + the marks statement used by manual marks
   feesReport: FeesReportSettings;      // scheduled fee reminders (message: oneClick.fees.template, shared with manual fees)
+  birthdays: BirthdaySettings;         // birthday wishes to both parents, early in the morning of the birthday
   seededTypes: string[];               // default message types already added once (a removed one is not re-added)
 }
 
@@ -63,6 +64,45 @@ export interface FeesReportSettings {
   dueWithinDays: number | null;        // only fees due within this many days from the run (0 = overdue/due today); null = all outstanding
   minAmount: number;                   // skip students owing less than this (₹)
 }
+
+export interface BirthdaySettings {
+  enabled: boolean;
+  time: string;                        // HH:MM, app timezone — ignores quiet hours, so 00:01 wishes go out at midnight
+  templates: string[];                 // 1–5 wishes; each child gets one, rotated so neighbours and siblings differ
+}
+
+// Variables: {{first_name}} {{student_name}} {{class}} {{section}} {{parent_name}} {{age}} {{age_th}} (age only when the DOB looks right)
+export const BIRTHDAY_TEMPLATES = [
+  `🎂 *Happy Birthday, {{first_name}}!* 🎉
+
+Dear Parent,
+The entire GCM Convent School family sends warm wishes to *{{student_name}}* on {{#if age_th}}this {{age_th}} birthday{{else}}this special day{{/if}}. May God bless {{first_name}} with a long, healthy and happy life, full of learning and laughter.
+
+With love,
+— GCM Convent School`,
+  `🎉 Many happy returns of the day, *{{first_name}}*! 🎈
+
+Today is all about you. We wish you a long life, good health and success in everything you do. Keep shining and keep smiling!
+
+Warm wishes from your teachers and friends at GCM Convent School 🌟`,
+  `Dear Parent,
+
+Wishing *{{student_name}}* ({{class}}) a very Happy Birthday! 🎂
+May this year bring {{first_name}} joy, wisdom and wonderful memories, and may {{first_name}} be blessed with a long and happy life.
+
+— Team GCM Convent School`,
+  `🌟 *Happy Birthday {{first_name}}!* 🌟
+
+{{#if age}}{{age}} years of smiles — and many, many more to come!{{else}}Here's to many, many more happy years!{{/if}} May all your dreams come true, and may you be blessed with health, happiness and a long life.
+
+Have a wonderful day! 🎁
+— GCM Convent School`,
+  `🎈 Happy Birthday, *{{first_name}}*! 🎈
+
+On your special day, the whole GCM Convent School family prays for your long life, good health and a bright future. May you keep growing in knowledge and kindness every year.
+
+Enjoy your day! 🎂`,
+];
 
 export const STATEMENT_TEMPLATE = `Dear Parent,
 
@@ -115,6 +155,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   waCheck: { enabled: true, everyDays: 7, perHour: 200 },
   api: { perMinute: 60 },
   oneClick: { marks: { template: MARKS_TEMPLATE }, fees: { template: FEES_TEMPLATE } },
+  birthdays: { enabled: false, time: '00:01', templates: BIRTHDAY_TEMPLATES },
   feesReport: { enabled: false, time: '10:00', repeat: 'weekly', days: [1], every: 7, startDate: '', skipHolidays: true, dueWithinDays: null, minAmount: 0 },
   marksReport: { enabled: false, time: '19:00', days: [1, 2, 3, 4, 5, 6], skipHolidays: true, startFrom: '', rules: DEFAULT_RULES, lines: DEFAULT_LINES, template: STATEMENT_TEMPLATE },
   seededTypes: ['notice', 'invitation', 'fees', 'greeting', 'reminder', 'sos', 'academic'],
@@ -178,7 +219,7 @@ export class SettingsService {
   }
 
   /** A type the app itself relies on (1-Click uses academic / fees): the saved one, else its default. */
-  async builtInType(key: 'academic' | 'fees'): Promise<MessageType> {
+  async builtInType(key: 'academic' | 'fees' | 'greeting'): Promise<MessageType> {
     return (await this.messageType(key)) ?? DEFAULT_SETTINGS.messageTypes.find((t) => t.key === key)!;
   }
 
@@ -200,6 +241,7 @@ export class SettingsService {
     }
     next.marksReport = cleanMarksReport(next.marksReport);
     next.feesReport = cleanFeesReport(next.feesReport);
+    next.birthdays = cleanBirthdays(next.birthdays);
     next.holidays = [...new Set((next.holidays ?? []).map((d) => String(d).trim()).filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d)))].sort();
     await this.db.query(
       `insert into settings(key, value, updated_at) values ('app', $1, now())
@@ -247,6 +289,17 @@ export function cleanFeesReport(f: any): FeesReportSettings {
     dueWithinDays: due === null || due === '' || due === undefined ? null : Math.max(0, Math.min(365, Math.round(Number(due) || 0))),
     minAmount: Math.max(0, Math.round(Number(f?.minAmount) || 0)),
   };
+}
+
+export function cleanBirthdays(b: any): BirthdaySettings {
+  const time = /^([01]?\d|2[0-3]):[0-5]\d$/.test(String(b?.time)) ? String(b.time).padStart(5, '0') : '00:01';
+  const templates = (Array.isArray(b?.templates) ? b.templates : BIRTHDAY_TEMPLATES)
+    .map((t: unknown) => String(t ?? '').replace(/\r\n/g, '\n').trim()).filter(Boolean).slice(0, 5) as string[];
+  if (!templates.length) throw new BadRequestException('Birthday wishes: keep at least one message');
+  templates.forEach((t, i) => {
+    try { checkTemplate(t); } catch (e) { throw new BadRequestException(`Birthday message ${i + 1}: ${(e as Error).message}`); }
+  });
+  return { enabled: !!b?.enabled, time, templates };
 }
 
 function deepMerge(base: any, patch: any): any {

@@ -8,11 +8,11 @@ import { buildFees, fmtDate, rupees, StudentVars } from './build';
 import { localDay } from '../campaigns/schedule';
 import { MarksService, Statement, TestFilter } from './marks.service';
 
-type Kind = 'marks' | 'fees';
-const TYPE: Record<Kind, 'academic' | 'fees'> = { marks: 'academic', fees: 'fees' };
+type Kind = 'marks' | 'fees' | 'birthday';
+const TYPE: Record<Kind, 'academic' | 'fees' | 'greeting'> = { marks: 'academic', fees: 'fees', birthday: 'greeting' };
 
-// Marks go to both parents (the same number twice gets one message); fee reminders only to the father
-const MODE: Record<Kind, RecipientMode> = { marks: 'both', fees: 'father' };
+// Marks and birthday wishes go to both parents (the same number twice gets one message); fee reminders only to the father
+const MODE: Record<Kind, RecipientMode> = { marks: 'both', fees: 'father', birthday: 'both' };
 
 interface Fetched {
   kind: Kind; ref: string; label: string; at: number;
@@ -25,7 +25,8 @@ export interface FeesFilter { groupIds?: number[]; dueBy?: string | null; minAmo
 export interface CampaignSpec {
   kind: Kind; ref: string; label: string; template: string; numberIds: number[];
   data: Map<number, StudentVars>;
-  auto?: boolean;                    // sent by a schedule (Daily Marks Report / fee reminders), not by hand
+  auto?: boolean;                    // sent by a schedule (Daily Marks Report / fee reminders / birthdays), not by hand
+  quietHours?: boolean;              // false = send even during quiet hours (midnight birthday wishes)
 }
 
 /**
@@ -175,6 +176,7 @@ export class OneClickService {
       ...(known ? { message_type: type.key } : { respect_quiet_hours: type.quietHours }),
       recipient_mode: mode, body: spec.template, number_ids: spec.numberIds, per_child: true,
     });
+    if (spec.quietHours === false) await this.campaigns.update(c!.id, { respect_quiet_hours: false });
     const students = await this.db.query<{ id: number; admission_no: string }>('select id, admission_no from students where id = any($1)', [[...spec.data.keys()]]);
     const columns = [...new Set(students.flatMap((x) => Object.keys(spec.data.get(x.id)!.vars)))];
     await this.db.tx(async (tx) => {
@@ -194,7 +196,7 @@ export class OneClickService {
     return { campaignId: c!.id, total: launched.total };
   }
 
-  /** Every marks / fees send (scheduled or by hand), plus scheduled runs that sent nothing or failed. Newest first. */
+  /** Every marks / fees / birthday send (scheduled or by hand), plus scheduled runs that sent nothing or failed. Newest first. */
   history() {
     return this.db.query(
       `select * from (
@@ -209,6 +211,10 @@ export class OneClickService {
          select 'run', id, null, 'Fee reminders', case when ok then 'nothing to send' when ok is null then 'running' else 'failed' end,
                 0, 0, 0, 0, 0, 0, started_at, 'fees', true, summary
          from fees_runs where campaign_id is null
+         union all
+         select 'run', id, null, 'Birthday wishes', case when ok then 'no birthdays' when ok is null then 'running' else 'failed' end,
+                0, 0, 0, 0, 0, 0, started_at, 'birthday', not manual, summary
+         from birthday_runs where campaign_id is null and ok is not true   -- a day without birthdays is not worth a row
        ) h order by created_at desc limit 30`);
   }
 }

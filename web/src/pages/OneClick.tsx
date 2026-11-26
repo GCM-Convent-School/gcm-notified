@@ -8,8 +8,9 @@ import { ListPicker } from './CampaignEditor';
 import type { GroupNode } from './Contacts';
 import { DailyMarksReport, MarksPick, MarksPicker } from './MarksReport';
 import { FeesReminders } from './FeesReport';
+import { BirthdayManual, BirthdayWishes } from './Birthdays';
 
-type Kind = 'marks' | 'fees';
+type Kind = 'marks' | 'fees' | 'birthday';
 interface Row {
   id: number; name: string; admission_no: string; class: string | null; section: string | null; summary: string;
   to: { relation: string; phone: string; optedOut: boolean; wa: boolean | null }[];
@@ -30,6 +31,10 @@ const KINDS: Record<Kind, { icon: string; title: string; text: string; vars: [st
     icon: '💰', title: 'Pending fees', text: "The father gets what's still outstanding for his child, straight from Frappe — weekly or every few days.",
     vars: [['amount', 'Amount due'], ['fee_list', 'Fee list'], ['due_date', 'Earliest due date'], ['fee_count', 'No. of fees'], ['student_name', 'Student'], ['class', 'Class'], ['section', 'Section'], ['parent_name', 'Parent']],
   },
+  birthday: {
+    icon: '🎂', title: 'Birthdays', text: "Both parents get a warm wish on their child's birthday, just after midnight — five messages rotate so no two parents see the same words.",
+    vars: [],
+  },
 };
 const STATUS: Record<Row['status'], [string, string]> = {
   ready: ['Ready', 'green'], no_number: ['No number', 'red'], not_on_whatsapp: ['Not on WhatsApp', 'red'], opted_out: ['Replied STOP', 'amber'],
@@ -43,6 +48,7 @@ interface HistoryRow {
 const AUTO: Record<Kind, { title: string; status: string }> = {
   marks: { title: 'Daily Marks Report', status: '/oneclick/marks-report' },
   fees: { title: 'Fee reminders', status: '/oneclick/fees-report' },
+  birthday: { title: 'Birthday wishes', status: '/oneclick/birthdays' },
 };
 
 export default function OneClick() {
@@ -60,7 +66,9 @@ export default function OneClick() {
             {([['auto', '⏱ Automatic (scheduled)'], ['manual', '✋ Manual']] as const).map(([k, l]) => (
               <button key={k} onClick={() => setParams({ kind, tab: k })} className={`rounded-lg px-4 py-1.5 ${tab === k ? 'bg-white font-semibold text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'}`}>{l}</button>))}
           </div>
-          {tab === 'auto' ? (kind === 'marks' ? <DailyMarksReport /> : <FeesReminders />) : <Flow key={kind} kind={kind} />}
+          {tab === 'auto'
+            ? (kind === 'marks' ? <DailyMarksReport /> : kind === 'fees' ? <FeesReminders /> : <BirthdayWishes />)
+            : kind === 'birthday' ? <BirthdayManual /> : <Flow key={kind} kind={kind} />}
           <History kind={kind} />
         </div>
       ) : <Home onPick={(k) => setParams({ kind: k })} />}
@@ -71,7 +79,7 @@ export default function OneClick() {
 function Home({ onPick }: { onPick: (k: Kind) => void }) {
   return (
     <div className="space-y-6">
-      <div className="grid gap-4 md:grid-cols-2">
+      <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
         {(Object.keys(KINDS) as Kind[]).map((k) => <KindCard key={k} kind={k} onPick={() => onPick(k)} />)}
       </div>
       <History />
@@ -80,8 +88,9 @@ function Home({ onPick }: { onPick: (k: Kind) => void }) {
 }
 
 function KindCard({ kind, onPick }: { kind: Kind; onPick: () => void }) {
-  const { data } = useLoad(() => api.get<{ settings: { enabled: boolean }; running: boolean; nextRuns: string[] }>(AUTO[kind].status), [kind], 60_000);
+  const { data } = useLoad(() => api.get<{ settings: { enabled: boolean }; running: boolean; nextRuns?: string[]; nextRun?: { at: string } | null }>(AUTO[kind].status), [kind], 60_000);
   const on = data?.settings.enabled;
+  const next = data?.nextRuns?.[0] ?? data?.nextRun?.at;
   return (
     <button onClick={onPick} className="card group p-5 text-left transition hover:border-brand-600 hover:shadow-md">
       <div className="flex items-start justify-between gap-3">
@@ -91,7 +100,7 @@ function KindCard({ kind, onPick }: { kind: Kind; onPick: () => void }) {
       <div className="mt-2 text-base font-semibold text-slate-900">{KINDS[kind].title}</div>
       <p className="mt-1 text-sm text-slate-600">{KINDS[kind].text}</p>
       <p className="mt-2 text-xs text-slate-500">
-        {AUTO[kind].title}: {!data ? '…' : on ? (data.nextRuns[0] ? `next ${fmtDate(data.nextRuns[0])}` : 'no run coming up') : 'off'}
+        {AUTO[kind].title}: {!data ? '…' : on ? (next ? `next ${fmtDate(next)}` : 'no run coming up') : 'off'}
       </p>
       <span className="mt-3 inline-block text-sm font-medium text-brand-700 group-hover:underline">Open — automatic & manual →</span>
     </button>
@@ -110,7 +119,7 @@ function History({ kind }: { kind?: Kind }) {
           <tbody>{rows.map((h) => (
             <tr key={`${h.row}-${h.id}`}>
               <td className="whitespace-nowrap text-xs text-slate-500">{fmtDate(h.created_at)}</td>
-              {!kind && <td className="whitespace-nowrap text-sm">{KINDS[h.kind]?.icon} {h.kind === 'marks' ? 'Marks' : 'Fees'}</td>}
+              {!kind && <td className="whitespace-nowrap text-sm">{KINDS[h.kind]?.icon} {KINDS[h.kind]?.title ?? h.kind}</td>}
               <td>{h.campaign_id ? <Link to={`/campaigns/${h.campaign_id}`} className="font-medium text-brand-700 hover:underline">{h.name}</Link> : <span className="text-slate-700">{h.name}</span>}</td>
               <td><Badge tone={h.auto ? 'violet' : 'blue'}>{h.auto ? 'Automatic' : 'Manual'}</Badge></td>
               <td><Badge tone={h.status === 'nothing to send' ? 'slate' : statusTone(h.status)}>{h.status}</Badge></td>
