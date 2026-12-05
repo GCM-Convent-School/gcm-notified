@@ -1,9 +1,10 @@
 import { Link } from 'react-router-dom';
 import { api, fmtDate } from '../api';
 import { Badge, Card, Empty, ErrorNote, PageHeader, Progress, Stat, statusLabel, statusTone, useLoad } from '../components/ui';
+import { QueueCard } from '../components/QueueCard';
 
 export default function Dashboard() {
-  const { data, error } = useLoad(() => api.get('/dashboard'), [], 10_000);
+  const { data, error, reload } = useLoad(() => api.get('/dashboard'), [], 10_000);
   const d = data;
   return (
     <>
@@ -17,6 +18,8 @@ export default function Dashboard() {
             <Stat label="Read" value={d.today?.read ?? 0} />
             <Stat label="Failed (24 h)" value={d.today?.failed ?? 0} tone={d.today?.failed ? 'red' : undefined} />
           </div>
+
+          <QueueCard onChange={reload} />
 
           <div className="grid gap-5 lg:grid-cols-2">
             <Card title="Numbers" actions={<Link to="/numbers" className="text-xs text-brand-700 hover:underline">Manage</Link>}>
