@@ -137,6 +137,16 @@ export class ApiService {
     return scored[0].r;
   }
 
+  /** A number by id, session or phone, connected or not (for clearing its queue). */
+  async pickNumberAny(sel: unknown): Promise<NumberRow> {
+    const s = String(sel).trim();
+    const digits = s.replace(/\D/g, '');
+    const rows = await this.db.query<NumberRow>('select * from wa_numbers order by id');
+    const n = rows.find((r) => String(r.id) === s || r.session === s || (digits.length >= 10 && !!r.phone && r.phone.endsWith(digits.slice(-10))));
+    if (!n) throw fail(404, 'number_not_found', `No WhatsApp number "${s}" in GCM Notified`);
+    return n;
+  }
+
   async send(key: KeyRow, b: ImageInput & { phone?: unknown; mobile?: unknown; to?: unknown; message?: unknown; text?: unknown; body?: unknown; caption?: unknown; number?: unknown; from?: unknown; ref?: unknown; client_ref?: unknown; expires_in?: unknown }) {
     const rawText = b?.message ?? b?.text ?? b?.body ?? b?.caption;
     const text = typeof rawText === 'string' ? rawText.replace(/\r\n/g, '\n').trim() : '';
@@ -203,20 +213,27 @@ export class ApiService {
 
   // ---------- waiting API messages (Settings → API) ----------
   /** How many API messages are still waiting to go out, per sending number. */
-  async queued() {
+  async queued(keyId?: number) {
     const rows = await this.db.query<{ number_id: number | null; label: string | null; n: number; oldest: Date }>(
       `select m.number_id, w.label, count(*)::int as n, min(m.created_at) as oldest
        from messages m left join wa_numbers w on w.id = m.number_id
-       where m.status = 'queued' and m.api_key_id is not null group by m.number_id, w.label order by n desc`);
+       where m.status = 'queued' and m.api_key_id is not null and ($1::int is null or m.api_key_id = $1)
+       group by m.number_id, w.label order by n desc`, [keyId ?? null]);
     return { total: rows.reduce((a, r) => a + r.n, 0), oldest: rows.reduce<Date | null>((a, r) => (!a || r.oldest < a ? r.oldest : a), null), byNumber: rows };
   }
 
-  /** Drops every API message still waiting (optionally only one number's), so nothing piles up into a burst. */
-  async clearQueued(numberId?: number) {
+  /**
+   * Drops every API message still waiting (optionally only one number's), so nothing piles up into a burst.
+   * With `key` (the public API) only that key's own messages are touched — one system can't wipe another's.
+   */
+  async clearQueued(numberId?: number, key?: KeyRow) {
     const rows = await this.db.query<{ id: number }>(
-      `update messages set status = 'skipped', error = 'Cleared from the queue by an admin'
-       where status = 'queued' and api_key_id is not null and ($1::int is null or number_id = $1) returning id`, [numberId ?? null]);
-    if (rows.length) await this.db.event('api', `${rows.length} waiting API message${rows.length === 1 ? '' : 's'} cleared by an admin`, 'warn');
+      `update messages set status = 'skipped', error = $3
+       where status = 'queued' and api_key_id is not null and ($1::int is null or number_id = $1) and ($2::int is null or api_key_id = $2)
+       returning id`, [numberId ?? null, key?.id ?? null, key ? `Cleared through the API by "${key.name}"` : 'Cleared from the queue by an admin']);
+    if (rows.length) {
+      await this.db.event('api', `${rows.length} waiting API message${rows.length === 1 ? '' : 's'} cleared ${key ? `through the API by "${key.name}"` : 'by an admin'}`, 'warn');
+    }
     return { cleared: rows.length };
   }
 
@@ -328,6 +345,38 @@ export class PublicApiController {
     @Param('id', ParseIntPipe) id: number,
   ) {
     return this.api.status(await this.api.authenticate(auth, x, token || apiKey), id);
+  }
+
+  /** This key's messages still waiting to go out. */
+  @Public()
+  @Get('queue')
+  async queue(
+    @Headers('authorization') auth: string | undefined,
+    @Headers('x-api-key') x: string | undefined,
+    @Query('token') token: string | undefined,
+    @Query('api_key') apiKey: string | undefined,
+  ) {
+    const k = await this.api.authenticate(auth, x, token || apiKey);
+    const q = await this.api.queued(k.id);
+    return { waiting: q.total, oldest: q.oldest, by_number: q.byNumber.map((r) => ({ number_id: r.number_id, label: r.label, waiting: r.n, oldest: r.oldest })) };
+  }
+
+  /** Clears this key's waiting messages (optionally only those for one sending number). They are never sent. */
+  @Public()
+  @Post('queue/clear')
+  @HttpCode(200)
+  async clearQueue(
+    @Headers('authorization') auth: string | undefined,
+    @Headers('x-api-key') x: string | undefined,
+    @Query('token') token: string | undefined,
+    @Query('api_key') apiKey: string | undefined,
+    @Req() req: Request,
+    @Body() b: any,
+  ) {
+    const k = await this.api.authenticate(auth, x, token || apiKey);
+    const sel = { ...(req.query as Record<string, any>), ...(b ?? {}) }.number;
+    const numberId = sel === undefined || sel === null || String(sel).trim() === '' ? undefined : (await this.api.pickNumberAny(sel)).id;
+    return this.api.clearQueued(numberId, k);
   }
 
   @Public()

@@ -176,6 +176,17 @@ export function ApiTab({ perMinute, onPerMinute, expireMinutes, onExpireMinutes,
   "from": { "id": 2, "label": "School office", "phone": "91…" }, "image": null,
   "created_at": "…", "sent_at": null, "delivered_at": null }`}</Code>
           <p className="text-xs text-slate-500">Status moves queued → sent → delivered → read (or failed / skipped with an <code>error</code>). People who replied STOP are refused. API messages ignore quiet hours — your system decides when to send.</p>
+          <p className="pt-2 font-medium text-slate-800">Clearing your waiting messages</p>
+          <p className="text-slate-600">
+            If WhatsApp was down and your requests piled up, your system can drop them so they are never sent late.
+            Each key only sees and clears <b>its own</b> messages. Messages already being sent are not affected; cleared ones show as <code>skipped</code>.
+          </p>
+          <Code>{`curl ${base}/queue -H "Authorization: Bearer autosend_YOUR_API_KEY"
+→ { "waiting": 42, "oldest": "…", "by_number": [ { "number_id": 2, "label": "School office", "waiting": 42, "oldest": "…" } ] }
+
+curl -X POST ${base}/queue/clear -H "Authorization: Bearer autosend_YOUR_API_KEY"
+→ { "cleared": 42 }`}</Code>
+          <p className="text-xs text-slate-500">Add <code>{'{"number": "2"}'}</code> (id, session or phone) to clear only what waits for one sending number.</p>
           <table className="table">
             <thead><tr><th className="w-16">HTTP</th><th>error</th><th>What to do</th></tr></thead>
             <tbody>{ERRORS.map(([c, e, w]) => <tr key={c}><td className="tabular-nums">{c}</td><td className="font-mono text-xs">{e}</td><td className="text-xs">{w}</td></tr>)}</tbody>

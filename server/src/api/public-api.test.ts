@@ -221,9 +221,9 @@ test('clearQueued drops only waiting API messages and reports the count', async 
   const api = new ApiService(db, mockSettings, new ApiMediaService(db));
   assert.deepEqual(await api.clearQueued(), { cleared: 3 });
   assert.match(sql, /status = 'queued' and api_key_id is not null/);
-  assert.deepEqual(params, [null]);
+  assert.deepEqual(params, [null, null, 'Cleared from the queue by an admin']);
   await api.clearQueued(4);
-  assert.deepEqual(params, [4]);
+  assert.deepEqual(params?.slice(0, 2), [4, null]);
 });
 
 test('queued totals waiting API messages per number', async () => {
@@ -235,4 +235,17 @@ test('queued totals waiting API messages per number', async () => {
   const q = await api.queued();
   assert.equal(q.total, 45);
   assert.equal(q.oldest?.toISOString(), '2026-12-05T08:00:00.000Z');
+});
+
+test('clearing through the API only touches that key\'s own waiting messages', async () => {
+  let call: any = null;
+  const db = { async query(sql: string, params: any[]) { call = { sql, params }; return [{ id: 1 }, { id: 2 }]; }, async event() {} } as any;
+  const api = new ApiService(db, mockSettings, new ApiMediaService(db));
+  const key = { id: 9, name: 'ERP', prefix: 'autosend_erp', created_at: new Date(), last_used_at: null, revoked_at: null };
+  assert.deepEqual(await api.clearQueued(undefined, key), { cleared: 2 });
+  assert.match(call.sql, /status = 'queued'/);
+  assert.equal(call.params[1], 9);                                   // only key 9
+  assert.match(call.params[2], /through the API by "ERP"/);
+  await api.clearQueued(3);
+  assert.deepEqual(call.params.slice(0, 2), [3, null]);              // dashboard: all keys, one number
 });
