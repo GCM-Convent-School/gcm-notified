@@ -18,6 +18,14 @@ const hash = (key: string) => createHash('sha256').update(key).digest('hex');
 const fail = (status: number, error: string, message: string) => new HttpException({ error, message }, status);
 const MAX_TEXT = 4096;
 
+/** "expires_in" in seconds (30 s – 24 h); null when not given. */
+export function expiresIn(v: unknown): number | null {
+  if (v === undefined || v === null || v === '') return null;
+  const n = Math.round(Number(v));
+  if (!Number.isFinite(n) || n < 30 || n > 86_400) throw fail(400, 'invalid_expires_in', '"expires_in" must be a number of seconds between 30 and 86400');
+  return n;
+}
+
 interface KeyRow { id: number; name: string; prefix: string; created_at: Date; last_used_at: Date | null; revoked_at: Date | null }
 
 @Injectable()
@@ -129,7 +137,7 @@ export class ApiService {
     return scored[0].r;
   }
 
-  async send(key: KeyRow, b: ImageInput & { phone?: unknown; mobile?: unknown; to?: unknown; message?: unknown; text?: unknown; body?: unknown; caption?: unknown; number?: unknown; from?: unknown; ref?: unknown; client_ref?: unknown }) {
+  async send(key: KeyRow, b: ImageInput & { phone?: unknown; mobile?: unknown; to?: unknown; message?: unknown; text?: unknown; body?: unknown; caption?: unknown; number?: unknown; from?: unknown; ref?: unknown; client_ref?: unknown; expires_in?: unknown }) {
     const rawText = b?.message ?? b?.text ?? b?.body ?? b?.caption;
     const text = typeof rawText === 'string' ? rawText.replace(/\r\n/g, '\n').trim() : '';
     const withImage = ApiMediaService.has(b ?? {});
@@ -143,6 +151,8 @@ export class ApiService {
 
     const rawRef = b?.ref ?? b?.client_ref;
     const ref = rawRef === undefined || rawRef === null || rawRef === '' ? null : String(rawRef).slice(0, 100);
+
+    const ttl = expiresIn(b?.expires_in);
 
     if (ref) {
       const dup = await this.db.one<{ id: number }>('select id from messages where api_key_id=$1 and client_ref=$2', [key.id, ref]);
@@ -159,21 +169,27 @@ export class ApiService {
     const n = await this.pickNumber(senderSel);
     const image = withImage ? await this.media.resolve(b) : null;
     const row = await this.db.one<{ id: number }>(
-      `insert into messages(number_id, fixed_number, chat_id, phone, recipient, body, priority, api_key_id, client_ref, media_id)
-       values ($1,true,$2,$3,$4,$5,10,$6,$7,$8) on conflict do nothing returning id`,
-      [n.id, toChatId(phone), phone, `API · ${key.name}`, text, key.id, ref, image?.id ?? null]);
+      `insert into messages(number_id, fixed_number, chat_id, phone, recipient, body, priority, api_key_id, client_ref, media_id, expires_at)
+       values ($1,true,$2,$3,$4,$5,10,$6,$7,$8, case when $9::int is null then null else now() + make_interval(secs => $9::int) end)
+       on conflict do nothing returning id`,
+      [n.id, toChatId(phone), phone, `API · ${key.name}`, text, key.id, ref, image?.id ?? null, ttl]);
     if (!row) { // same ref sent twice at the same moment
       const dup = await this.db.one<{ id: number }>('select id from messages where api_key_id=$1 and client_ref=$2', [key.id, ref]);
       return { ...(await this.status(key, dup!.id)), duplicate: true };
     }
     const out: Record<string, unknown> = await this.status(key, row.id);
-    if (n.sent_today >= effectiveCap(n)) out.warning = `"${n.label}" reached its safe daily limit — the message waits until tomorrow`;
+    if (n.sent_today >= effectiveCap(n)) {
+      const mins = (await this.settings.get()).api?.expireMinutes ?? 30;
+      out.warning = ttl || mins > 0
+        ? `"${n.label}" reached its safe daily limit — the message waits, and is dropped if it can't go out in time`
+        : `"${n.label}" reached its safe daily limit — the message waits until tomorrow`;
+    }
     return out;
   }
 
   async status(key: KeyRow, id: number) {
     const m = await this.db.one<any>(
-      `select m.id, m.status, m.error, m.phone, m.client_ref, m.created_at, m.sent_at, m.ack_at, n.id as number_id, n.label, n.phone as number_phone,
+      `select m.id, m.status, m.error, m.phone, m.client_ref, m.created_at, m.expires_at, m.sent_at, m.ack_at, n.id as number_id, n.label, n.phone as number_phone,
               f.id as image_id, f.filename as image_filename
        from messages m left join wa_numbers n on n.id = m.number_id left join media f on f.id = m.media_id where m.id=$1 and m.api_key_id=$2`, [id, key.id]);
     if (!m) throw fail(404, 'message_not_found', 'No message with this id for this key');
@@ -181,8 +197,27 @@ export class ApiService {
       id: Number(m.id), status: m.status, error: m.error ?? null, phone: m.phone, ref: m.client_ref ?? null,
       from: m.number_id ? { id: m.number_id, label: m.label, phone: m.number_phone } : null,
       image: m.image_id ? { id: m.image_id, filename: m.image_filename } : null,
-      created_at: m.created_at, sent_at: m.sent_at, delivered_at: ['delivered', 'read'].includes(m.status) ? m.ack_at : null,
+      created_at: m.created_at, expires_at: m.expires_at ?? null, sent_at: m.sent_at, delivered_at: ['delivered', 'read'].includes(m.status) ? m.ack_at : null,
     };
+  }
+
+  // ---------- waiting API messages (Settings → API) ----------
+  /** How many API messages are still waiting to go out, per sending number. */
+  async queued() {
+    const rows = await this.db.query<{ number_id: number | null; label: string | null; n: number; oldest: Date }>(
+      `select m.number_id, w.label, count(*)::int as n, min(m.created_at) as oldest
+       from messages m left join wa_numbers w on w.id = m.number_id
+       where m.status = 'queued' and m.api_key_id is not null group by m.number_id, w.label order by n desc`);
+    return { total: rows.reduce((a, r) => a + r.n, 0), oldest: rows.reduce<Date | null>((a, r) => (!a || r.oldest < a ? r.oldest : a), null), byNumber: rows };
+  }
+
+  /** Drops every API message still waiting (optionally only one number's), so nothing piles up into a burst. */
+  async clearQueued(numberId?: number) {
+    const rows = await this.db.query<{ id: number }>(
+      `update messages set status = 'skipped', error = 'Cleared from the queue by an admin'
+       where status = 'queued' and api_key_id is not null and ($1::int is null or number_id = $1) returning id`, [numberId ?? null]);
+    if (rows.length) await this.db.event('api', `${rows.length} waiting API message${rows.length === 1 ? '' : 's'} cleared by an admin`, 'warn');
+    return { cleared: rows.length };
   }
 
   /** Upload once, then send to many with "image_id". */
@@ -317,4 +352,8 @@ export class ApiKeysController {
   @Delete(':id') revoke(@Param('id', ParseIntPipe) id: number) { return this.api.revokeKey(id); }
   @Get('recent') recent() { return this.api.recent(); }
   @Get('numbers') numbers() { return this.api.activeNumbers(); }
+  @Get('queued') queued() { return this.api.queued(); }
+  @Post('clear-queue') @HttpCode(200) clear(@Body('number_id') numberId?: number) {
+    return this.api.clearQueued(numberId === undefined || numberId === null || String(numberId) === '' ? undefined : Number(numberId));
+  }
 }

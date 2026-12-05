@@ -203,3 +203,36 @@ test('send with a base64 image stores it once and uses the message as caption', 
   await assert.rejects(api.send(key, { phone: '9876543210', image, image_url: 'https://example.com/a.png' }), (e: any) => e.response.error === 'invalid_image');
   await assert.rejects(api.send(key, { phone: '9876543210', image_url: 'http://127.0.0.1:3000/x.png' }), (e: any) => e.response.error === 'invalid_image_url');
 });
+
+test('expires_in is optional and bounded', async () => {
+  const { expiresIn } = await import('./public-api');
+  assert.equal(expiresIn(undefined), null);
+  assert.equal(expiresIn(''), null);
+  assert.equal(expiresIn('600'), 600);
+  assert.throws(() => expiresIn(5));
+  assert.throws(() => expiresIn(100_000));
+  assert.throws(() => expiresIn('soon'));
+});
+
+test('clearQueued drops only waiting API messages and reports the count', async () => {
+  let sql = '';
+  let params: any[] | undefined;
+  const db = mockDb([], (q, p) => { sql = q; params = p; return [{ id: 1 }, { id: 2 }, { id: 3 }]; });
+  const api = new ApiService(db, mockSettings, new ApiMediaService(db));
+  assert.deepEqual(await api.clearQueued(), { cleared: 3 });
+  assert.match(sql, /status = 'queued' and api_key_id is not null/);
+  assert.deepEqual(params, [null]);
+  await api.clearQueued(4);
+  assert.deepEqual(params, [4]);
+});
+
+test('queued totals waiting API messages per number', async () => {
+  const db = mockDb([
+    { number_id: 2, label: 'rocky', n: 40, oldest: new Date('2026-12-05T10:00:00Z') },
+    { number_id: 3, label: 'office', n: 5, oldest: new Date('2026-12-05T08:00:00Z') },
+  ]);
+  const api = new ApiService(db, mockSettings, new ApiMediaService(db));
+  const q = await api.queued();
+  assert.equal(q.total, 45);
+  assert.equal(q.oldest?.toISOString(), '2026-12-05T08:00:00.000Z');
+});

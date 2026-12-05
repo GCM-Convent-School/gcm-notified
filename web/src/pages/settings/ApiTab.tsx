@@ -26,11 +26,20 @@ function Code({ children }: { children: string }) {
   );
 }
 
-export function ApiTab({ perMinute, onPerMinute }: { perMinute: number; onPerMinute: (n: number) => void }) {
+type Speed = 'urgent' | 'normal' | 'safe';
+const SPEEDS: [Speed, string][] = [['urgent', 'Urgent'], ['normal', 'Normal (recommended)'], ['safe', 'Safe']];
+
+export function ApiTab({ perMinute, onPerMinute, expireMinutes, onExpireMinutes, speed, onSpeed }: {
+  perMinute: number; onPerMinute: (n: number) => void;
+  expireMinutes: number; onExpireMinutes: (n: number) => void;
+  speed: Speed; onSpeed: (s: Speed) => void;
+}) {
   const toast = useToast();
   const keys = useLoad(() => api.get<any[]>('/api-keys'), []);
   const numbers = useLoad(() => api.get<any[]>('/api-keys/numbers'), []);
   const recent = useLoad(() => api.get<any[]>('/api-keys/recent'), [], 15_000);
+  const queued = useLoad(() => api.get<{ total: number; oldest: string | null; byNumber: { number_id: number | null; label: string | null; n: number; oldest: string }[] }>('/api-keys/queued'), [], 10_000);
+  const [clearing, setClearing] = useState(false);
   const [name, setName] = useState('');
   const [created, setCreated] = useState<{ name: string; key: string } | null>(null);
   const base = `${location.origin}/api/v1`;
@@ -44,8 +53,52 @@ export function ApiTab({ perMinute, onPerMinute }: { perMinute: number; onPerMin
     try { await api.del(`/api-keys/${k.id}`); keys.reload(); toast('Key revoked'); } catch (e) { toast((e as Error).message, 'error'); }
   };
 
+  const clear = async (numberId?: number, label?: string | null) => {
+    const n = numberId === undefined ? queued.data?.total : queued.data?.byNumber.find((r) => r.number_id === numberId)?.n;
+    if (!confirm(`Clear ${n} waiting message${n === 1 ? '' : 's'}${label ? ` for "${label}"` : ''}? They will not be sent. The systems that sent them are not told — they can send again if still needed.`)) return;
+    setClearing(true);
+    try {
+      const r = await api.post<{ cleared: number }>('/api-keys/clear-queue', numberId === undefined ? {} : { number_id: numberId });
+      toast(`Cleared ${r.cleared} message${r.cleared === 1 ? '' : 's'}`); queued.reload(); recent.reload();
+    } catch (e) { toast((e as Error).message, 'error'); } finally { setClearing(false); }
+  };
+
   return (
     <div className="space-y-5">
+      <Card title="Waiting to send" actions={queued.data?.total ? (
+        <button className="btn-danger" disabled={clearing} onClick={() => clear()}>Clear all {queued.data.total}</button>
+      ) : undefined}>
+        {queued.data?.total ? (
+          <div className="space-y-3 text-sm">
+            <p className="text-slate-600">
+              <b>{queued.data.total}</b> API message{queued.data.total === 1 ? ' is' : 's are'} queued{queued.data.oldest && <> — the oldest since {fmtDate(queued.data.oldest)}</>}.
+              They pile up while a number is disconnected, paused or at its daily limit. Clear them so they don't all go out at once when it's back.
+            </p>
+            <table className="table">
+              <thead><tr><th>Number</th><th className="text-right">Waiting</th><th>Oldest</th><th /></tr></thead>
+              <tbody>{queued.data.byNumber.map((r) => (
+                <tr key={r.number_id ?? 0}>
+                  <td>{r.label ?? '—'}</td>
+                  <td className="text-right tabular-nums">{r.n}</td>
+                  <td className="text-xs text-slate-500">{fmtDate(r.oldest)}</td>
+                  <td className="text-right">{r.number_id !== null && <button className="btn-ghost text-xs" disabled={clearing} onClick={() => clear(r.number_id!, r.label)}>Clear</button>}</td>
+                </tr>))}</tbody>
+            </table>
+          </div>
+        ) : <p className="text-sm text-slate-500">Nothing waiting — every API message has gone out.</p>}
+        <div className="mt-4 flex flex-wrap gap-4 border-t border-slate-100 pt-4">
+          <Field label="Drop waiting messages after (minutes, 0 = never)">
+            <input className="input w-28" type="number" min={0} max={1440} value={expireMinutes} onChange={(e) => onExpireMinutes(Number(e.target.value))} />
+          </Field>
+          <Field label="Pace of API messages">
+            <select className="input w-56" value={speed} onChange={(e) => onSpeed(e.target.value as Speed)}>
+              {SPEEDS.map(([k, l]) => <option key={k} value={k}>{l}</option>)}
+            </select>
+          </Field>
+        </div>
+        <p className="mt-2 text-xs text-slate-500">A message that can't go out in time is dropped (status <i>skipped</i>) rather than sent late. Senders can also pass <code>expires_in</code> (seconds) per message, e.g. 600 for a login code. The pace uses the delays and pauses of the speed preset in Sending &amp; safety.</p>
+      </Card>
+
       <Card title="API keys" actions={<span className="text-xs text-slate-500">Keys are shown once, then stored only as a fingerprint</span>}>
         <div className="mb-4 flex flex-wrap items-end gap-2">
           <Field label="New key for"><input className="input w-64" value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. School ERP, Website" onKeyDown={(e) => e.key === 'Enter' && name.trim() && create()} /></Field>
@@ -96,6 +149,7 @@ export function ApiTab({ perMinute, onPerMinute }: { perMinute: number; onPerMin
               <tr><td className="font-mono text-xs">image_id</td><td>Optional. An image uploaded earlier with <code>POST /api/v1/media</code> — upload once, send to many.</td></tr>
               <tr><td className="font-mono text-xs">number / from</td><td>Optional. If omitted, smart load balancing chooses the best available active number under daily cap.</td></tr>
               <tr><td className="font-mono text-xs">ref</td><td>Optional. Idempotency reference for your message to prevent duplicate sends on retries.</td></tr>
+              <tr><td className="font-mono text-xs">expires_in</td><td>Optional. Seconds (30 – 86400). If the message hasn't gone out by then it is dropped (<i>skipped</i>) instead of sent late — e.g. 600 for a login code.</td></tr>
             </tbody>
           </table>
           <p className="pt-2 font-medium text-slate-800">Sending an image</p>
@@ -117,7 +171,7 @@ export function ApiTab({ perMinute, onPerMinute }: { perMinute: number; onPerMin
           <p className="text-slate-600">Sending one picture to many parents? Upload it once and pass <code>image_id</code> in each message:</p>
           <Code>{`curl -X POST ${base}/media -H "Authorization: Bearer autosend_YOUR_API_KEY" -F image=@circular.png
 → { "image_id": 57, "filename": "circular.png", "mimetype": "image/png", "size_bytes": 182344, "reused": false }`}</Code>
-          <p className="text-slate-600">Answer (<b>202</b>): the message is queued and goes out within seconds, with the number's safe pacing. Check it with <code>GET /api/v1/messages/&lt;id&gt;</code>:</p>
+          <p className="text-slate-600">Answer (<b>202</b>): the message is queued and goes out within seconds, at the pace set under <i>Waiting to send</i>; one that waits longer than its limit is dropped. Check it with <code>GET /api/v1/messages/&lt;id&gt;</code>:</p>
           <Code>{`{ "id": 1234, "status": "queued", "phone": "919876543210", "ref": null,
   "from": { "id": 2, "label": "School office", "phone": "91…" }, "image": null,
   "created_at": "…", "sent_at": null, "delivered_at": null }`}</Code>

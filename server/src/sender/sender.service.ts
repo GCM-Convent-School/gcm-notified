@@ -18,6 +18,7 @@ import { addDays, atLocal, localDay, spreadBlock, SpreadSchedule } from '../camp
 interface MessageRow {
   id: number; campaign_id: number | null; number_id: number; chat_id: string; phone: string | null; body: string;
   media_id: number | null; attempts: number; recipient: string | null; ignore_opt_out: boolean;
+  api_key_id: number | null; created_at: Date; expires_at: Date | null;
 }
 interface Speed {
   delay_min_ms: number; delay_max_ms: number; burst_min: number; burst_max: number;
@@ -59,6 +60,8 @@ export class SenderService implements OnApplicationBootstrap, OnModuleDestroy {
     for (const id of ids) if (!this.loops.has(id)) this.startLoop(id);
     for (const [id, s] of this.loops) if (!ids.includes(id)) { s.running = false; this.loops.delete(id); }
 
+    await this.expireApiMessages();
+
     for (const id of this.dirtyCampaigns) await this.campaigns.refreshCounters(id);
     this.dirtyCampaigns.clear();
 
@@ -70,6 +73,24 @@ export class SenderService implements OnApplicationBootstrap, OnModuleDestroy {
       await this.campaigns.refreshCounters(c.id);
       await this.db.event('campaign', `Campaign "${c.name}" completed`);
     }
+  }
+
+  /**
+   * API messages that waited too long (their own "expires_in", or Settings → API → expire after) are dropped:
+   * a login code or reminder that arrives hours late is useless, and a backlog sent all at once gets a number blocked.
+   */
+  async expireApiMessages(): Promise<number> {
+    const minutes = (await this.settings.get()).api?.expireMinutes ?? 30;
+    const rows = await this.db.query<{ id: number }>(`
+      update messages set status = 'skipped',
+        error = case when expires_at is not null then 'Expired — not sent before its deadline'
+                     else 'Expired — waited longer than ' || $1::int || ' min (Settings → API)' end
+      where status = 'queued' and api_key_id is not null
+        and ((expires_at is not null and expires_at <= now())
+          or (expires_at is null and $1::int > 0 and created_at < now() - make_interval(mins => $1::int)))
+      returning id`, [minutes]);
+    if (rows.length) await this.db.event('api', `${rows.length} queued API message${rows.length === 1 ? '' : 's'} expired and will not be sent`, 'warn');
+    return rows.length;
   }
 
   private startLoop(numberId: number) {
@@ -119,7 +140,14 @@ export class SenderService implements OnApplicationBootstrap, OnModuleDestroy {
       returning m.*`, [numberId, quiet, held]);
     if (!msg) return quiet ? 60_000 : 5_000;
 
-    const speed = msg.campaign_id ? await this.db.one<Speed>('select * from campaigns where id=$1', [msg.campaign_id]) : null;
+    // Waited too long (the supervisor sweeps these every 10 s; this catches one picked in between)
+    if (msg.api_key_id && isExpired(msg, s.api?.expireMinutes ?? 30)) {
+      await this.finish(msg.id, 'skipped', 'Expired — not sent in time');
+      return 200;
+    }
+
+    const speed = msg.campaign_id ? await this.db.one<Speed>('select * from campaigns where id=$1', [msg.campaign_id])
+      : msg.api_key_id ? apiSpeed(s.speedPresets[s.api?.speed ?? 'normal'] ?? s.speedPresets.normal) : null;
     if (msg.campaign_id) this.dirtyCampaigns.add(msg.campaign_id);
 
     // Spread-out campaign: re-check its window and daily limit now (the held list above is cached for a few seconds)
@@ -181,7 +209,7 @@ export class SenderService implements OnApplicationBootstrap, OnModuleDestroy {
       return this.onSendError(n, msg, e as Error);
     }
 
-    if (!speed) return 1500; // test message
+    if (!speed) return 1500; // test message from the dashboard
     let wait = between(speed.delay_min_ms, speed.delay_max_ms);
     if (!state.burstTarget) state.burstTarget = between(speed.burst_min, speed.burst_max);
     if (++state.burstCount >= state.burstTarget && speed.burst_max > 0) {
@@ -277,4 +305,18 @@ export class SenderService implements OnApplicationBootstrap, OnModuleDestroy {
     await this.alerts.send(`autopause:${n.id}`, `Number auto-paused: ${n.label}`,
       `${reason}. Sending from "${n.label}" has stopped to protect the number. Check the failed messages, then resume it from Numbers.`, n.id);
   }
+}
+
+/** An API message past its own deadline, or older than the Settings → API limit (0 = no limit). */
+export function isExpired(m: { created_at: Date | string; expires_at?: Date | string | null }, expireMinutes: number, now = Date.now()): boolean {
+  if (m.expires_at) return new Date(m.expires_at).getTime() <= now;
+  return expireMinutes > 0 && new Date(m.created_at).getTime() < now - expireMinutes * 60_000;
+}
+
+/** API messages use a Settings speed preset (delays + burst pauses) instead of going out back to back. */
+export function apiSpeed(p: { delayMinMs: number; delayMaxMs: number; burstMin: number; burstMax: number; burstPauseMinMs: number; burstPauseMaxMs: number }): Speed {
+  return {
+    delay_min_ms: p.delayMinMs, delay_max_ms: p.delayMaxMs, burst_min: p.burstMin, burst_max: p.burstMax,
+    burst_pause_min_ms: p.burstPauseMinMs, burst_pause_max_ms: p.burstPauseMaxMs, typing: false,
+  };
 }

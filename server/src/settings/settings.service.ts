@@ -32,7 +32,9 @@ export interface AppSettings {
   frequencyCap: { perDay: number };   // messages per person per day across all campaigns (0 = off; emergencies exempt)
   holidays: string[];                  // extra holidays (YYYY-MM-DD) on top of Frappe's Holiday List
   waCheck: { enabled: boolean; everyDays: number; perHour: number };   // background "is this number on WhatsApp?" check
-  api: { perMinute: number };          // public send API: messages per key per minute
+  // public send API: requests per key per minute; queued API messages older than expireMinutes are dropped
+  // (0 = never) and they go out at the pace of the `speed` preset, so a backlog never leaves in one burst
+  api: { perMinute: number; expireMinutes: number; speed: 'urgent' | 'normal' | 'safe' };
   oneClick: { marks: { template: string }; fees: { template: string } };
   marksReport: MarksReportSettings;    // Daily Marks Report + the marks statement used by manual marks
   feesReport: FeesReportSettings;      // scheduled fee reminders (message: oneClick.fees.template, shared with manual fees)
@@ -153,7 +155,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   frequencyCap: { perDay: 3 },
   holidays: [],
   waCheck: { enabled: true, everyDays: 7, perHour: 200 },
-  api: { perMinute: 60 },
+  api: { perMinute: 60, expireMinutes: 30, speed: 'normal' },
   oneClick: { marks: { template: MARKS_TEMPLATE }, fees: { template: FEES_TEMPLATE } },
   birthdays: { enabled: false, time: '00:01', templates: BIRTHDAY_TEMPLATES },
   feesReport: { enabled: false, time: '10:00', repeat: 'weekly', days: [1], every: 7, startDate: '', skipHolidays: true, dueWithinDays: null, minAmount: 0 },
@@ -233,7 +235,12 @@ export class SettingsService {
       everyDays: Math.max(1, Math.min(90, Math.round(Number(next.waCheck?.everyDays) || 7))),
       perHour: Math.max(10, Math.min(1000, Math.round(Number(next.waCheck?.perHour) || 200))),
     };
-    next.api = { perMinute: Math.max(1, Math.min(600, Math.round(Number(next.api?.perMinute) || 60))) };
+    const exp = Number(next.api?.expireMinutes);
+    next.api = {
+      perMinute: Math.max(1, Math.min(600, Math.round(Number(next.api?.perMinute) || 60))),
+      expireMinutes: Number.isFinite(exp) ? Math.max(0, Math.min(1440, Math.round(exp))) : 30,
+      speed: (['urgent', 'normal', 'safe'] as const).includes(next.api?.speed as any) ? next.api.speed : 'normal',
+    };
     for (const k of ['marks', 'fees'] as const) {
       const t = String(next.oneClick?.[k]?.template ?? '').trim();
       try { checkTemplate(t); } catch (e) { throw new BadRequestException(`${k === 'marks' ? 'Marks' : 'Fees'} message: ${(e as Error).message}`); }

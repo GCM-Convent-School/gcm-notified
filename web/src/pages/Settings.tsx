@@ -142,7 +142,9 @@ export default function Settings() {
         </div>
       </Card>
     ),
-    api: <ApiTab perMinute={s.api.perMinute} onPerMinute={(n) => set('api.perMinute', n)} />,
+    api: <ApiTab perMinute={s.api.perMinute} onPerMinute={(n) => set('api.perMinute', n)}
+      expireMinutes={s.api.expireMinutes ?? 30} onExpireMinutes={(n) => set('api.expireMinutes', n)}
+      speed={s.api.speed ?? 'normal'} onSpeed={(v) => set('api.speed', v)} />,
     school: (
       <Stack>
         <Card title="Frappe sync">
