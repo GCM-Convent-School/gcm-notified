@@ -1,0 +1,103 @@
+import { renderMessage } from '../campaigns/render';
+
+// Message templates for the Meta WhatsApp Cloud API. Meta only delivers pre-approved templates (outside a
+// 24-hour chat window), so each Special notification has one fixed template here: submit it from
+// Settings → Meta Cloud API, and once Meta approves it the notification can switch to the Meta engine.
+// Text stays factual and about the parent's own child (no offers, no promotion) so marks and fees qualify as UTILITY.
+
+export type Use = 'marks_daily' | 'marks_weekly' | 'marks_manual' | 'fees' | 'birthday';
+export const USES: Use[] = ['marks_daily', 'marks_weekly', 'marks_manual', 'fees', 'birthday'];
+export const USE_LABEL: Record<Use, string> = {
+  marks_daily: 'Daily Marks Report', marks_weekly: 'Weekly Marks Report', marks_manual: 'Marks (manual)', fees: 'Fee reminders', birthday: 'Birthday wishes',
+};
+
+export interface Param {
+  expr: string;          // filled from the same variables as the WAHA message, e.g. "{{student_name}}"
+  example: string;       // shown to Meta's reviewers
+  fallback?: string;     // Meta refuses empty parameters
+  max?: number;
+}
+export interface TemplateDef {
+  name: string; language: string; category: 'UTILITY' | 'MARKETING';
+  body: string; footer?: string; params: Param[];
+  note?: string;
+}
+
+const MARKS_PARAMS: Param[] = [
+  { expr: '{{student_name}}', example: 'Aarav Sharma' },
+  { expr: '{{#if section}}{{section}}{{else}}{{class}}{{/if}}', example: '5TH A', fallback: 'class' },
+  { expr: '{{period}}', example: 'Marks added on 12 Dec 2026', fallback: 'Latest marks' },
+  { expr: '{{marks}}', example: 'Maths Unit Test (10 Dec): 18/20; Science Unit Test (11 Dec): 15/20', max: 700 },
+  { expr: '{{total}} / {{max}} ({{percent}}%)', example: '33 / 40 (82.5%)' },
+  { expr: '{{rank_line}}', example: 'Class rank: 3 of 32 in 5TH A', fallback: 'Class rank is shared once the whole class has been marked.' },
+];
+
+export const TEMPLATES: Record<string, TemplateDef> = {
+  gcm_marks_update: {
+    name: 'gcm_marks_update', language: 'en', category: 'UTILITY',
+    body: 'Dear Parent,\n\nMarks update for {{1}} ({{2}})\n{{3}}:\n{{4}}\n\nTotal: {{5}}\n{{6}}\n\nPlease contact the class teacher for any query.',
+    footer: 'GCM Convent School', params: MARKS_PARAMS,
+  },
+  gcm_marks_weekly: {
+    name: 'gcm_marks_weekly', language: 'en', category: 'UTILITY',
+    body: 'Dear Parent,\n\nWeekly marks summary for {{1}} ({{2}})\nWeek: {{3}}\n{{4}}\n\nTotal this week: {{5}}\n{{6}}\n\nPlease contact the class teacher for any query.',
+    footer: 'GCM Convent School', params: MARKS_PARAMS.map((p, i) => (i === 2 ? { ...p, example: '7 Dec 2026 – 13 Dec 2026', fallback: 'this week' } : p)),
+  },
+  gcm_fee_reminder: {
+    name: 'gcm_fee_reminder', language: 'en', category: 'UTILITY',
+    body: 'Dear Parent,\n\nThis is a reminder that fees of {{1}} are pending for {{2}} ({{3}}).\nDetails: {{4}}\nEarliest due date: {{5}}\n\nPlease pay at the school office at the earliest. Kindly ignore this message if already paid.',
+    footer: 'GCM Convent School',
+    params: [
+      { expr: '{{amount}}', example: '₹6,000' },
+      { expr: '{{student_name}}', example: 'Aarav Sharma' },
+      { expr: '{{class}}', example: '5TH', fallback: 'class' },
+      { expr: '{{fee_list}}', example: 'Tuition fee Term 2: ₹4,500; Transport fee Dec: ₹1,500', max: 600 },
+      { expr: '{{due_date}}', example: '10 Dec 2026', fallback: 'as per the fee schedule' },
+    ],
+  },
+  gcm_birthday_wish: {
+    name: 'gcm_birthday_wish', language: 'en', category: 'MARKETING',
+    body: 'Dear Parent,\n\nThe GCM Convent School family wishes {{1}} a very happy birthday! 🎂 May this year bring joy, good health and a long, happy life.\n\nWith warm wishes',
+    footer: 'GCM Convent School',
+    params: [{ expr: '{{student_name}}', example: 'Aarav Sharma' }],
+    note: 'Greetings are not a transaction, so Meta treats this as MARKETING (costlier, and parents can mute marketing). Keep birthdays on WAHA unless you need Meta.',
+  },
+};
+
+export const TEMPLATE_FOR: Record<Use, string> = {
+  marks_daily: 'gcm_marks_update', marks_manual: 'gcm_marks_update', marks_weekly: 'gcm_marks_weekly', fees: 'gcm_fee_reminder', birthday: 'gcm_birthday_wish',
+};
+
+/**
+ * A parameter as Meta accepts it: one line (no new lines or tabs, never more than 4 spaces in a row), not empty.
+ * Lists ("• Maths: 18/20" on separate lines) become "Maths: 18/20; Science: 15/20".
+ */
+export function cleanParam(raw: string, fallback = '-', max = 300): string {
+  let s = String(raw ?? '')
+    .split(/\r?\n/).map((l) => l.replace(/^\s*[•·\-*]\s+/, '').trim()).filter(Boolean).join('; ')
+    .replace(/\t/g, ' ').replace(/ {2,}/g, ' ').trim();
+  if (!s) s = fallback;
+  return s.length > max ? `${s.slice(0, max - 1).trimEnd()}…` : s;
+}
+
+/** The parameter values for one recipient, from the same variables the WAHA message uses. */
+export function fillParams(def: TemplateDef, vars: Record<string, unknown>): string[] {
+  return def.params.map((p) => cleanParam(renderMessage(p.expr, vars), p.fallback, p.max));
+}
+
+/** What the parent will read — kept on the message so reports and previews show the real text. */
+export function previewText(def: TemplateDef, params: string[]): string {
+  const body = def.body.replace(/{{(\d+)}}/g, (_, n) => params[Number(n) - 1] ?? '');
+  return def.footer ? `${body}\n\n${def.footer}` : body;
+}
+
+/** The create-template request Meta expects, with example values for the reviewers. */
+export function createPayload(def: TemplateDef) {
+  return {
+    name: def.name, language: def.language, category: def.category, allow_category_change: false,
+    components: [
+      { type: 'BODY', text: def.body, example: { body_text: [def.params.map((p) => p.example)] } },
+      ...(def.footer ? [{ type: 'FOOTER', text: def.footer }] : []),
+    ],
+  };
+}

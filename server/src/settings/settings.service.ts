@@ -39,8 +39,23 @@ export interface AppSettings {
   marksReport: MarksReportSettings;    // Daily Marks Report + the marks statement used by manual marks
   feesReport: FeesReportSettings;      // scheduled fee reminders (message: oneClick.fees.template, shared with manual fees)
   birthdays: BirthdaySettings;         // birthday wishes to both parents, early in the morning of the birthday
+  marksWeekly: MarksWeeklySettings;    // Weekly Marks Report: one statement per student for the whole week
+  engines: Engines;                    // which engine sends each Special notification: WAHA (our numbers) or Meta Cloud API (approved templates)
   queue: QueueSettings;                // campaign messages that waited too long are dropped instead of sent late (API: api.expireMinutes)
   seededTypes: string[];               // default message types already added once (a removed one is not re-added)
+}
+
+export type Engine = 'waha' | 'meta';
+export interface Engines { marks_daily: Engine; marks_weekly: Engine; marks_manual: Engine; fees: Engine; birthday: Engine }
+export const DEFAULT_ENGINES: Engines = { marks_daily: 'waha', marks_weekly: 'waha', marks_manual: 'waha', fees: 'waha', birthday: 'waha' };
+
+/** Weekly Marks Report: on `day` at `time`, every result added since the last weekly run (at most the last 7 days). */
+export interface MarksWeeklySettings {
+  enabled: boolean;
+  day: number;                         // 0 = Sunday
+  time: string;                        // HH:MM, app timezone
+  skipHolidays: boolean;
+  template: string;
 }
 
 /** Daily Marks Report: runs at `time` on `days`, sends every result added since the last successful run. */
@@ -132,6 +147,17 @@ export const MARKS_TEMPLATE = `Dear Parent,
 
 — GCM Convent School`;
 
+export const WEEKLY_TEMPLATE = `Dear Parent,
+
+Weekly marks summary of *{{student_name}}* ({{section}}) — {{period}}:
+
+{{marks}}
+
+*Total this week: {{total}} / {{max}} ({{percent}}%)*
+{{rank_line}}
+
+— GCM Convent School`;
+
 export const FEES_TEMPLATE = `Dear Parent,
 
 This is a gentle reminder that fees of *{{amount}}* are pending for *{{student_name}}* ({{class}}).
@@ -164,6 +190,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   oneClick: { marks: { template: MARKS_TEMPLATE }, fees: { template: FEES_TEMPLATE } },
   birthdays: { enabled: false, time: '00:01', templates: BIRTHDAY_TEMPLATES },
   queue: { campaignMaxWaitHours: 0 },
+  marksWeekly: { enabled: false, day: 6, time: '17:00', skipHolidays: false, template: WEEKLY_TEMPLATE },
+  engines: DEFAULT_ENGINES,
   feesReport: { enabled: false, time: '10:00', repeat: 'weekly', days: [1], every: 7, startDate: '', skipHolidays: true, dueWithinDays: null, minAmount: 0 },
   marksReport: { enabled: false, time: '19:00', days: [1, 2, 3, 4, 5, 6], skipHolidays: true, startFrom: '', rules: DEFAULT_RULES, lines: DEFAULT_LINES, template: STATEMENT_TEMPLATE },
   seededTypes: ['notice', 'invitation', 'fees', 'greeting', 'reminder', 'sos', 'academic'],
@@ -255,6 +283,14 @@ export class SettingsService {
     next.marksReport = cleanMarksReport(next.marksReport);
     next.feesReport = cleanFeesReport(next.feesReport);
     next.birthdays = cleanBirthdays(next.birthdays);
+    const w = next.marksWeekly ?? DEFAULT_SETTINGS.marksWeekly;
+    const wt = String(w.template ?? '').trim();
+    try { checkTemplate(wt); } catch (e) { throw new BadRequestException(`Weekly marks message: ${(e as Error).message}`); }
+    next.marksWeekly = {
+      enabled: !!w.enabled, day: Math.max(0, Math.min(6, Math.round(Number(w.day)))) || 0,
+      time: /^([01]\d|2[0-3]):[0-5]\d$/.test(String(w.time)) ? w.time : '17:00', skipHolidays: !!w.skipHolidays, template: wt || WEEKLY_TEMPLATE,
+    };
+    next.engines = Object.fromEntries(Object.keys(DEFAULT_ENGINES).map((k) => [k, (next.engines as any)?.[k] === 'meta' ? 'meta' : 'waha'])) as unknown as Engines;
     const hours = (v: unknown, d: number) => (Number.isFinite(Number(v)) && v !== null && v !== '' ? Math.max(0, Math.min(720, Math.round(Number(v)))) : d);
     next.queue = { campaignMaxWaitHours: hours(next.queue?.campaignMaxWaitHours, 0) };   // 0 = never
     next.holidays = [...new Set((next.holidays ?? []).map((d) => String(d).trim()).filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d)))].sort();

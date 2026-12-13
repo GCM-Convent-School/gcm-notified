@@ -139,9 +139,8 @@ export class MarksReportService {
     };
     if (!data.size) return base;   // no marks → no messages
 
-    const numbers = await this.db.query<{ id: number }>(`select id from wa_numbers where status='WORKING' and not paused and auto_use order by id`);
-    if (!numbers.length) throw new BadRequestException('No connected WhatsApp number is available to send from');
-    const r = await this.oneClick.createCampaign({ kind: 'marks', ref: 'daily', label: 'Daily marks report', template: s.template, numberIds: numbers.map((n) => n.id), data, auto: true });
+    const numberIds = await this.oneClick.senders('marks_daily');
+    const r = await this.oneClick.createCampaign({ kind: 'marks', ref: 'daily', label: 'Daily marks report', template: s.template, numberIds, use: 'marks_daily', data, auto: true });
     await this.marks.recordSent(data, r.campaignId, runId);
     await this.db.event('campaign', `Daily Marks Report: ${data.size} students, ${base.tests.length} tests (${r.total} messages)`);
     return { ...base, campaignId: r.campaignId, messages: r.total };

@@ -85,8 +85,7 @@ export class BirthdayService {
     const base = { day, children: kids.length, names: kids.map((k) => k.student_name), noNumber: noNumber.map((k) => k.student_name), messages: 0, campaignId: null as number | null };
     if (!kids.length) return base;
 
-    const numbers = await this.db.query<{ id: number }>(`select id from wa_numbers where status='WORKING' and not paused and auto_use order by id`);
-    if (!numbers.length) throw new BadRequestException('No connected WhatsApp number is available to send from');
+    const numberIds = await this.oneClick.senders('birthday');
     const wish = assignWishes(kids, templates.length);
     const data = new Map<number, StudentVars>(kids.map((k) => [k.id, {
       vars: { [`wish_${wish.get(k.id)! + 1}`]: '1', ...ageOn(k.dob, day), birthday: fmtDate(day) },
@@ -94,7 +93,7 @@ export class BirthdayService {
     }]));
     const r = await this.oneClick.createCampaign({
       kind: 'birthday', ref: `birthday-${day.slice(0, 4)}`, label: `Birthday wishes${kids.length === 1 ? ` — ${kids[0].student_name}` : ` (${kids.length})`}`,
-      template: rotatingBody(templates), numberIds: numbers.map((n) => n.id), data, auto: !o.manual, quietHours: false,
+      template: rotatingBody(templates), numberIds, use: 'birthday', data, auto: !o.manual, quietHours: false,
     });
     for (const k of kids) {
       await this.db.query(

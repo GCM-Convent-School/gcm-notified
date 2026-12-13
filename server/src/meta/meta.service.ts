@@ -1,0 +1,402 @@
+import { BadRequestException, Body, Controller, ForbiddenException, Get, Header, HttpCode, Injectable, Logger, OnModuleDestroy, Param, Post, Put, Query, Req } from '@nestjs/common';
+import { Interval } from '@nestjs/schedule';
+import type { Request } from 'express';
+import { createHmac, timingSafeEqual } from 'crypto';
+import { config } from '../config';
+import { Public } from '../auth/auth';
+import { Db } from '../db/db.service';
+import { SettingsService, Engine } from '../settings/settings.service';
+import { SenderService } from '../sender/sender.service';
+import { AlertsService } from '../alerts/alerts.service';
+import { inQuietHours } from '../common/time';
+import { maskPhone } from '../common/phone';
+import { createPayload, TEMPLATE_FOR, TEMPLATES, USE_LABEL, USES, Use } from './templates';
+
+interface MetaConfig {
+  phone_number_id: string; waba_id: string; access_token: string; app_secret: string; verify_token: string; api_version: string; per_second: number;
+}
+export interface MetaTemplateRef { name: string; language: string; use: Use }
+interface Queued { id: number; phone: string | null; chat_id: string; body: string; campaign_id: number | null; ignore_opt_out: boolean; template: { name: string; language: string; params: string[] } }
+
+export class MetaError extends Error {
+  constructor(message: string, readonly code: number, readonly status: number) { super(message); }
+}
+
+/** What to do with a message after Meta refused it. */
+export function classifyMetaError(code: number, status: number): 'retry' | 'skip' | 'fail' | 'stop' {
+  if (code === 190 || code === 10 || code === 200 || status === 401) return 'stop';             // token expired / no permission: hold everything
+  if (code === 4 || code === 80007 || code === 130429 || code === 131056 || status === 429 || status >= 500) return 'retry';  // rate limits, Meta down
+  if (code === 131026 || code === 131030 || code === 131050) return 'skip';                    // not on WhatsApp / not allowed / user stopped marketing
+  return 'fail';
+}
+
+/** "919876543210@c.us" or "+91 98765 43210" → "919876543210" (Meta wants digits with the country code). */
+export const metaTo = (phone: string | null, chatId: string) => (phone || chatId.split('@')[0]).replace(/\D/g, '');
+
+const STATUS_RANK: Record<string, number> = { queued: 0, sending: 1, sent: 2, delivered: 3, read: 4 };
+
+/**
+ * Meta WhatsApp Cloud API: the second sending engine. Only approved templates can be sent (parents
+ * have not messaged us first), so each Special notification is mapped to one template in ./templates.
+ * Credentials live in the meta_config row and never go to the browser.
+ */
+@Injectable()
+export class MetaService implements OnModuleDestroy {
+  private readonly log = new Logger('Meta');
+  private busy = false;
+  private stopping = false;
+  private heldUntil = 0;                 // after an auth error, wait before trying again
+  private alerted = false;
+
+  constructor(private readonly db: Db, private readonly settings: SettingsService, private readonly sender: SenderService, private readonly alerts: AlertsService) {}
+
+  onModuleDestroy() { this.stopping = true; }
+
+  private async cfg(): Promise<MetaConfig> {
+    return (await this.db.one<MetaConfig>('select * from meta_config where id=1'))!;
+  }
+  private ready(c: MetaConfig) { return !!(c.phone_number_id && c.waba_id && c.access_token); }
+
+  // ---------- Graph API ----------
+  private async graph<T = any>(c: MetaConfig, path: string, init: { method?: string; body?: unknown } = {}): Promise<T> {
+    const res = await fetch(`https://graph.facebook.com/${c.api_version}/${path}`, {
+      method: init.method ?? 'GET',
+      headers: { Authorization: `Bearer ${c.access_token}`, ...(init.body ? { 'Content-Type': 'application/json' } : {}) },
+      body: init.body ? JSON.stringify(init.body) : undefined,
+      signal: AbortSignal.timeout(20_000),
+    });
+    const j = await res.json().catch(() => ({})) as any;
+    if (!res.ok || j.error) {
+      const e = j.error ?? {};
+      const detail = e.error_data?.details ?? e.error_user_msg ?? '';
+      throw new MetaError(`${e.message ?? `HTTP ${res.status}`}${detail && detail !== e.message ? ` — ${detail}` : ''}`.slice(0, 500), Number(e.code) || 0, res.status);
+    }
+    return j as T;
+  }
+
+  // ---------- settings (dashboard) ----------
+  async publicConfig() {
+    const c = await this.cfg();
+    const s = await this.settings.get();
+    return {
+      phoneNumberId: c.phone_number_id, wabaId: c.waba_id, apiVersion: c.api_version, perSecond: c.per_second,
+      hasToken: !!c.access_token, tokenEnds: c.access_token ? c.access_token.slice(-4) : '', hasAppSecret: !!c.app_secret,
+      verifyToken: c.verify_token, webhookUrl: `${config.publicUrl}/api/webhooks/meta`, ready: this.ready(c),
+      engines: s.engines, sendingEnabled: config.sendingEnabled,
+    };
+  }
+
+  async saveConfig(b: { phoneNumberId?: string; wabaId?: string; accessToken?: string; appSecret?: string; apiVersion?: string; perSecond?: number }) {
+    const c = await this.cfg();
+    const id = (v: unknown, cur: string) => (v === undefined ? cur : String(v).trim().replace(/\D/g, ''));
+    const ver = b.apiVersion === undefined ? c.api_version : String(b.apiVersion).trim();
+    if (!/^v\d{2}\.\d$/.test(ver)) throw new BadRequestException('API version looks like v21.0');
+    // Empty secret fields mean "keep the saved one"; the browser never sees them
+    const token = b.accessToken ? String(b.accessToken).trim() : c.access_token;
+    const secret = b.appSecret ? String(b.appSecret).trim() : c.app_secret;
+    const perSecond = b.perSecond === undefined ? c.per_second : Math.max(1, Math.min(50, Math.round(Number(b.perSecond) || 5)));
+    await this.db.query(
+      `update meta_config set phone_number_id=$1, waba_id=$2, access_token=$3, app_secret=$4, api_version=$5, per_second=$6, updated_at=now() where id=1`,
+      [id(b.phoneNumberId, c.phone_number_id), id(b.wabaId, c.waba_id), token, secret, ver, perSecond]);
+    this.heldUntil = 0; this.alerted = false;
+    await this.db.event('settings', 'Meta Cloud API settings changed');
+    return this.publicConfig();
+  }
+
+  /** Checks the token and phone number id: returns the number Meta sends from. */
+  async test() {
+    const c = await this.cfg();
+    if (!this.ready(c)) throw new BadRequestException('Fill in the phone number ID, WhatsApp Business Account ID and access token first');
+    try {
+      const n = await this.graph(c, `${c.phone_number_id}?fields=display_phone_number,verified_name,quality_rating,messaging_limit_tier,code_verification_status`);
+      return { ok: true, number: n.display_phone_number, name: n.verified_name, quality: n.quality_rating, limit: n.messaging_limit_tier ?? null };
+    } catch (e) {
+      throw new BadRequestException(`Meta said: ${(e as Error).message}`);
+    }
+  }
+
+  // ---------- templates ----------
+  async templates() {
+    const rows = await this.db.query<{ name: string; language: string; status: string; category: string | null; reason: string | null; checked_at: Date }>('select * from meta_templates');
+    const st = new Map(rows.map((r) => [`${r.name}|${r.language}`, r]));
+    return Object.values(TEMPLATES).map((d) => {
+      const r = st.get(`${d.name}|${d.language}`);
+      return {
+        name: d.name, language: d.language, category: d.category, body: d.body, footer: d.footer ?? '', note: d.note ?? '',
+        params: d.params.map((p, i) => ({ n: i + 1, expr: p.expr, example: p.example })),
+        uses: USES.filter((u) => TEMPLATE_FOR[u] === d.name).map((u) => USE_LABEL[u]),
+        status: r?.status ?? 'NOT_SUBMITTED', metaCategory: r?.category ?? null, reason: r?.reason ?? null, checkedAt: r?.checked_at ?? null,
+      };
+    });
+  }
+
+  private async saveStatus(name: string, language: string, status: string, category: string | null, reason: string | null) {
+    await this.db.query(
+      `insert into meta_templates(name, language, status, category, reason, checked_at) values ($1,$2,$3,$4,$5,now())
+       on conflict (name, language) do update set status=excluded.status, category=excluded.category, reason=excluded.reason, checked_at=now()`,
+      [name, language, status, category, reason]);
+  }
+
+  /** Reads the approval status of our templates from Meta (also runs every 30 minutes while any is pending). */
+  async sync() {
+    const c = await this.cfg();
+    if (!this.ready(c)) throw new BadRequestException('Save the Meta Cloud API settings first');
+    const found = new Set<string>();
+    let next: string | null = `${c.waba_id}/message_templates?fields=name,language,status,category,rejected_reason&limit=100`;
+    for (let page = 0; next && page < 20; page++) {
+      const r: any = await this.graph(c, next);
+      for (const t of r.data ?? []) {
+        if (!TEMPLATES[t.name]) continue;
+        found.add(`${t.name}|${t.language}`);
+        await this.saveStatus(t.name, t.language, t.status, t.category ?? null, t.rejected_reason && t.rejected_reason !== 'NONE' ? t.rejected_reason : null);
+      }
+      next = r.paging?.next ? String(r.paging.next).replace(/^https:\/\/graph\.facebook\.com\/v[\d.]+\//, '') : null;
+    }
+    // Deleted in WhatsApp Manager since we last looked
+    for (const d of Object.values(TEMPLATES)) {
+      if (!found.has(`${d.name}|${d.language}`)) await this.db.query(`delete from meta_templates where name=$1 and language=$2`, [d.name, d.language]);
+    }
+    return this.templates();
+  }
+
+  async submit(name: string) {
+    const def = TEMPLATES[name];
+    if (!def) throw new BadRequestException('Unknown template');
+    const c = await this.cfg();
+    if (!this.ready(c)) throw new BadRequestException('Save the Meta Cloud API settings first');
+    try {
+      const r = await this.graph<{ id: string; status: string; category: string }>(c, `${c.waba_id}/message_templates`, { method: 'POST', body: createPayload(def) });
+      await this.saveStatus(def.name, def.language, r.status ?? 'PENDING', r.category ?? def.category, null);
+      await this.db.event('settings', `Meta template "${def.name}" submitted for approval (${r.category ?? def.category})`);
+    } catch (e) {
+      // Already there (submitted from WhatsApp Manager or an earlier click): just read its status
+      if (/already exists|duplicate/i.test((e as Error).message)) return this.sync();
+      throw new BadRequestException(`Meta said: ${(e as Error).message}`);
+    }
+    return this.templates();
+  }
+
+  @Interval(30 * 60_000)
+  async autoSync() {
+    const c = await this.cfg().catch(() => null);
+    if (!c || !this.ready(c)) return;
+    const pending = await this.db.one(`select 1 from meta_templates where status in ('PENDING','IN_APPEAL')`);
+    if (pending) await this.sync().catch((e) => this.log.warn(`Template sync: ${(e as Error).message}`));
+  }
+
+  // ---------- engine switch ----------
+  /** The approved template a notification sends with, or null when it uses WAHA. Throws if Meta is chosen but cannot send. */
+  async templateFor(use: Use): Promise<MetaTemplateRef | null> {
+    const s = await this.settings.get();
+    if (s.engines[use] !== 'meta') return null;
+    await this.assertCanUse(use);
+    const def = TEMPLATES[TEMPLATE_FOR[use]];
+    return { name: def.name, language: def.language, use };
+  }
+
+  private async assertCanUse(use: Use) {
+    const c = await this.cfg();
+    if (!this.ready(c)) throw new BadRequestException(`${USE_LABEL[use]} is set to the Meta Cloud API, but Meta is not set up (Settings → Meta Cloud API)`);
+    const def = TEMPLATES[TEMPLATE_FOR[use]];
+    const row = await this.db.one<{ status: string }>('select status from meta_templates where name=$1 and language=$2', [def.name, def.language]);
+    if (row?.status !== 'APPROVED') {
+      throw new BadRequestException(`${USE_LABEL[use]} is set to the Meta Cloud API, but its template "${def.name}" is ${row ? row.status.toLowerCase() : 'not submitted'} — it must be approved by Meta first`);
+    }
+  }
+
+  async setEngine(use: string, engine: string) {
+    if (!USES.includes(use as Use)) throw new BadRequestException('Unknown notification');
+    const e: Engine = engine === 'meta' ? 'meta' : 'waha';
+    if (e === 'meta') await this.assertCanUse(use as Use);
+    const s = await this.settings.get();
+    await this.settings.update({ engines: { ...s.engines, [use]: e } });
+    await this.db.event('settings', `${USE_LABEL[use as Use]} now sends through ${e === 'meta' ? 'the Meta Cloud API' : 'WAHA'}`);
+    return this.publicConfig();
+  }
+
+  // ---------- sending ----------
+  /** Sends queued template messages, a few per second (Meta allows far more; this keeps the quality rating safe). */
+  @Interval(1000)
+  async tick() {
+    if (this.busy || this.stopping || Date.now() < this.heldUntil) return;
+    this.busy = true;
+    try {
+      const c = await this.cfg();
+      if (!this.ready(c) && config.sendingEnabled) return;
+      const s = await this.settings.get();
+      const quiet = s.quietHours.enabled && inQuietHours(s.quietHours.start, s.quietHours.end);
+      const batch = await this.db.query<Queued>(`
+        with next as (
+          select m.id from messages m left join campaigns c on c.id = m.campaign_id
+          where m.status = 'queued' and m.template is not null
+            and (m.not_before is null or m.not_before <= now())
+            and (m.campaign_id is null or c.status = 'running')
+            and (not $1 or m.campaign_id is null or not c.respect_quiet_hours)
+          order by m.priority desc, m.id
+          limit $2
+          for update of m skip locked
+        )
+        update messages m set status = 'sending', attempts = m.attempts + 1
+        from next where m.id = next.id
+        returning m.id, m.phone, m.chat_id, m.body, m.campaign_id, m.ignore_opt_out, m.template`, [quiet, c.per_second]);
+      for (const m of batch) {
+        if (this.stopping) break;
+        if (m.campaign_id) this.sender.dirtyCampaigns.add(m.campaign_id);
+        await this.sendOne(c, m);
+      }
+    } catch (e) {
+      this.log.error(`Send loop: ${(e as Error).message}`);
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  private async finish(id: number, status: string, error: string | null, wamid: string | null = null) {
+    await this.db.query(
+      `update messages set status=$2, error=$3, waha_id=coalesce($4, waha_id), sent_at = case when $2 = 'sent' then now() else sent_at end where id=$1`,
+      [id, status, error, wamid]);
+  }
+
+  private async sendOne(c: MetaConfig, m: Queued) {
+    if (m.phone && !m.ignore_opt_out && (await this.db.one('select 1 from opt_outs where phone=$1', [m.phone]))) {
+      return this.finish(m.id, 'skipped', 'Opted out');
+    }
+    const to = metaTo(m.phone, m.chat_id);
+    if (to.length < 8) return this.finish(m.id, 'failed', 'No phone number to send to');
+    if (!config.sendingEnabled) {
+      this.log.log(`[dry-run] Meta ${m.template.name} → ${maskPhone(m.phone ?? to)}`);
+      return this.finish(m.id, 'sent', null, `dry-run-meta-${m.id}`);
+    }
+    try {
+      const r = await this.graph<{ messages?: { id: string }[] }>(c, `${c.phone_number_id}/messages`, {
+        method: 'POST',
+        body: {
+          messaging_product: 'whatsapp', recipient_type: 'individual', to, type: 'template',
+          template: {
+            name: m.template.name, language: { code: m.template.language },
+            components: m.template.params.length ? [{ type: 'body', parameters: m.template.params.map((text) => ({ type: 'text', text })) }] : [],
+          },
+        },
+      });
+      await this.finish(m.id, 'sent', null, r.messages?.[0]?.id ?? null);
+    } catch (e) {
+      const err = e as Error;
+      const timedOut = err.name === 'TimeoutError' || err.name === 'AbortError';
+      if (timedOut) return this.finish(m.id, 'failed', 'Timed out — may have been delivered. Not retried automatically to avoid a duplicate.');
+      const what = e instanceof MetaError ? classifyMetaError(e.code, e.status) : 'retry';
+      const text = `Meta: ${err.message}`.slice(0, 500);
+      if (what === 'stop') {
+        await this.db.query(`update messages set status='queued', attempts=greatest(attempts-1,0), error=$2 where id=$1`, [m.id, text]);
+        this.heldUntil = Date.now() + 5 * 60_000;
+        if (!this.alerted) {
+          this.alerted = true;
+          await this.alerts.send('meta-auth', 'Meta Cloud API stopped', `Meta refused the access token, so template messages are waiting. Update the token in Settings → Meta Cloud API.\n\n${err.message}`).catch(() => undefined);
+          await this.db.event('sender', `Meta Cloud API refused the access token — messages wait until it is fixed`, 'warn');
+        }
+      } else if (what === 'retry' && (await this.attempts(m.id)) < 5) {
+        await this.db.query(`update messages set status='queued', error=$2, not_before=now() + interval '1 minute' where id=$1`, [m.id, text]);
+        this.heldUntil = Date.now() + 10_000;
+      } else {
+        await this.finish(m.id, what === 'skip' ? 'skipped' : 'failed', text);
+      }
+    }
+  }
+
+  private async attempts(id: number) {
+    return (await this.db.one<{ attempts: number }>('select attempts from messages where id=$1', [id]))?.attempts ?? 0;
+  }
+
+  // ---------- webhook ----------
+  async verifyToken() { return (await this.cfg()).verify_token; }
+
+  async webhook(raw: Buffer | undefined, signature: string | undefined, body: any) {
+    const c = await this.cfg();
+    // Unsigned calls could fake receipts or STOP replies, so nothing is accepted until the App Secret is saved
+    if (!c.app_secret) { this.log.warn('Meta webhook ignored: save the App Secret in Settings → Meta Cloud API'); return; }
+    const want = `sha256=${createHmac('sha256', c.app_secret).update(raw ?? Buffer.alloc(0)).digest('hex')}`;
+    const got = String(signature ?? '');
+    if (got.length !== want.length || !timingSafeEqual(Buffer.from(got), Buffer.from(want))) throw new ForbiddenException('Bad signature');
+
+    for (const entry of body?.entry ?? []) {
+      for (const ch of entry.changes ?? []) {
+        const v = ch.value ?? {};
+        if (ch.field === 'message_template_status_update' && v.message_template_name && TEMPLATES[v.message_template_name]) {
+          await this.saveStatus(v.message_template_name, v.message_template_language ?? 'en', String(v.event ?? '').toUpperCase(), null, v.reason && v.reason !== 'NONE' ? v.reason : null);
+          continue;
+        }
+        if (ch.field !== 'messages') continue;
+        for (const st of v.statuses ?? []) await this.onStatus(st);
+        for (const msg of v.messages ?? []) await this.onIncoming(msg);
+      }
+    }
+  }
+
+  private async onStatus(st: any) {
+    const status = String(st.status ?? '');
+    const m = await this.db.one<{ id: number; status: string; campaign_id: number | null }>(`select id, status, campaign_id from messages where waha_id=$1`, [String(st.id ?? '')]);
+    if (!m) return;
+    if (status === 'failed') {
+      const e = st.errors?.[0];
+      const code = Number(e?.code) || 0;
+      const reason = `Meta: ${e?.title ?? 'failed'}${e?.error_data?.details ? ` — ${e.error_data.details}` : ''}`.slice(0, 500);
+      await this.db.query(`update messages set status=$2, error=$3, ack_at=now() where id=$1`, [m.id, classifyMetaError(code, 400) === 'skip' ? 'skipped' : 'failed', reason]);
+    } else if (STATUS_RANK[status] !== undefined && (STATUS_RANK[m.status] ?? 9) < STATUS_RANK[status]) {
+      await this.db.query('update messages set status=$2, ack_at=now() where id=$1', [m.id, status]);   // never downgrade
+    } else return;
+    if (m.campaign_id) this.sender.dirtyCampaigns.add(m.campaign_id);
+  }
+
+  /** STOP / UNSUBSCRIBE replies to the Meta number opt the parent out, same as on WAHA. */
+  private async onIncoming(msg: any) {
+    const raw = msg.text?.body ?? msg.button?.text ?? msg.interactive?.button_reply?.title ?? '';
+    const text = String(raw).trim().toLowerCase().replace(/[^\p{L}\p{N} ]/gu, '').trim();
+    const s = await this.settings.get();
+    if (!s.optOutKeywords.includes(text)) return;
+    const phone = String(msg.from ?? '').replace(/\D/g, '');
+    if (phone.length < 8) return;
+    const res = await this.db.query(`insert into opt_outs(phone, reason) values ($1,'keyword') on conflict do nothing returning phone`, [phone]);
+    await this.db.query(`update messages set status='skipped', error='Opted out' where phone=$1 and status='queued'`, [phone]);
+    if (res.length) await this.db.event('optout', `${maskPhone(phone)} opted out ("${text}") via the Meta number`);
+  }
+}
+
+@Controller('meta')
+export class MetaController {
+  constructor(private readonly meta: MetaService) {}
+  @Get() get() { return this.meta.publicConfig(); }
+  @Put() save(@Body() b: any) { return this.meta.saveConfig(b ?? {}); }
+  @Post('test') test() { return this.meta.test(); }
+  @Get('templates') templates() { return this.meta.templates(); }
+  @Post('templates/sync') sync() { return this.meta.sync(); }
+  @Post('templates/:name/submit') submit(@Param('name') name: string) { return this.meta.submit(name); }
+  @Put('engine') engine(@Body() b: { use: string; engine: string }) { return this.meta.setEngine(b?.use, b?.engine); }
+}
+
+/** Meta calls these: GET once to verify the webhook URL, then POST for delivery receipts, replies and template reviews. */
+@Controller('webhooks/meta')
+export class MetaWebhookController {
+  private readonly log = new Logger('MetaWebhook');
+  constructor(private readonly meta: MetaService) {}
+
+  @Public()
+  @Get()
+  @Header('Content-Type', 'text/plain')
+  async verify(@Query('hub.mode') mode: string, @Query('hub.verify_token') token: string, @Query('hub.challenge') challenge: string) {
+    const want = await this.meta.verifyToken();
+    if (mode !== 'subscribe' || !token || token.length !== want.length || !timingSafeEqual(Buffer.from(token), Buffer.from(want))) throw new ForbiddenException();
+    return String(challenge ?? '');
+  }
+
+  @Public()
+  @Post()
+  @HttpCode(200)
+  async receive(@Req() req: Request & { rawBody?: Buffer }) {
+    try {
+      await this.meta.webhook(req.rawBody, req.headers['x-hub-signature-256'] as string | undefined, req.body);
+    } catch (e) {
+      if (e instanceof ForbiddenException) throw e;
+      this.log.error((e as Error).message);
+    }
+    return { ok: true };
+  }
+}

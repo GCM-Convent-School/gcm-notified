@@ -1,4 +1,5 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { fillParams, previewText, TEMPLATES } from '../meta/templates';
 import { Db } from '../db/db.service';
 import { SettingsService } from '../settings/settings.service';
 import { NumbersService } from '../numbers/numbers.service';
@@ -21,6 +22,7 @@ export interface Campaign {
   delay_min_ms: number; delay_max_ms: number; burst_min: number; burst_max: number; burst_pause_min_ms: number; burst_pause_max_ms: number;
   typing: boolean; respect_quiet_hours: boolean;
   message_type: string | null; number_rule: NumberRule | null; override_opt_out: boolean;
+  engine: 'waha' | 'meta'; meta_template: { name: string; language: string; use: string } | null;   // meta = Meta Cloud API template
   schedule: Schedule | null; parent_id: number | null; run_day: string | null; next_run_at: Date | null; runs: number; last_run_at: Date | null;
   total: number; sent: number; delivered: number; read: number; failed: number; skipped: number;
   created_at: Date; started_at: Date | null; finished_at: Date | null;
@@ -341,7 +343,9 @@ export class CampaignsService {
     const opted = new Set((await this.db.query<{ phone: string }>('select phone from opt_outs')).map((x) => x.phone));
     const optedOut = r.recipients.filter((x) => x.phone && opted.has(x.phone)).length;
     const samples = r.recipients.slice(0, limit).map((x) => ({
-      to: x.display, phone: x.phone, text: c.body ? safeRender(c.body, x.vars) : '',
+      to: x.display, phone: x.phone,
+      text: c.engine === 'meta' && TEMPLATES[c.meta_template?.name ?? ''] ? previewText(TEMPLATES[c.meta_template!.name], fillParams(TEMPLATES[c.meta_template!.name], x.vars))
+        : c.body ? safeRender(c.body, x.vars) : '',
     }));
     const numbers = (await this.numbers.list()).filter((n) =>
       c.kind === 'wa_groups' ? (c.audience.waGroups ?? []).some((g) => g.numberId === n.id) : c.number_ids.includes(n.id));
@@ -361,7 +365,9 @@ export class CampaignsService {
     if (isTemplate(c)) return this.activate(c);
     if (!c.body.trim() && !c.media_id) throw new BadRequestException('Add a message or an attachment');
     for (const v of variants(c.body)) checkTemplate(v);
-    if (c.kind === 'contacts' && !c.number_ids.length) throw new BadRequestException('Select at least one WhatsApp number to send from');
+    const meta = c.engine === 'meta' ? TEMPLATES[c.meta_template?.name ?? ''] : null;
+    if (c.engine === 'meta' && (!meta || c.kind !== 'contacts')) throw new BadRequestException('This Meta Cloud API campaign has no valid template');
+    if (c.kind === 'contacts' && !meta && !c.number_ids.length) throw new BadRequestException('Select at least one WhatsApp number to send from');
     const known = new Set((await this.db.query<{ id: number }>('select id from wa_numbers')).map((n) => n.id));
     if (c.number_ids.some((n) => !known.has(n))) throw new BadRequestException('A selected number no longer exists');
 
@@ -388,15 +394,22 @@ export class CampaignsService {
         }
         // Versions separated by "===" are shared out evenly across recipients
         const versions = variants(c.body);
-        const body = c.body ? safeRender(versions[(i - 1) % versions.length], rec.vars) : '';
+        let body = c.body ? safeRender(versions[(i - 1) % versions.length], rec.vars) : '';
+        // Meta: the approved template filled with this parent's values; body keeps the text they will read
+        let template: string | null = null;
+        if (meta) {
+          const params = fillParams(meta, rec.vars);
+          template = JSON.stringify({ name: meta.name, language: meta.language, params });
+          body = previewText(meta, params);
+        }
         // Spread-out campaigns start at their start time; several per-child messages to one parent are 3 minutes apart
         const start = c.schedule?.mode === 'spread' ? Math.max(Date.now(), Date.parse(c.schedule.startAt)) : Date.now();
         const notBefore = rec.childIndex > 0 || start > Date.now() ? new Date(start + rec.childIndex * 180_000) : null;
         await tx.query(
-          `insert into messages(campaign_id, number_id, fixed_number, chat_id, phone, recipient, body, media_id, status, error, not_before, phone_label, ignore_opt_out)
-           values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
-          [c.id, fixed, fixed !== null, rec.chatId, rec.phone || null, rec.display, body, c.media_id,
-           isOpted ? 'skipped' : 'queued', isOpted ? 'Opted out' : null, notBefore, rec.label ?? null, c.override_opt_out],
+          `insert into messages(campaign_id, number_id, fixed_number, chat_id, phone, recipient, body, media_id, status, error, not_before, phone_label, ignore_opt_out, template)
+           values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
+          [c.id, fixed, fixed !== null, rec.chatId, rec.phone || null, rec.display, body, meta ? null : c.media_id,
+           isOpted ? 'skipped' : 'queued', isOpted ? 'Opted out' : null, notBefore, rec.label ?? null, c.override_opt_out, template],
         );
       }
       await tx.query(`update campaigns set status='running', started_at=now() where id=$1`, [c.id]);

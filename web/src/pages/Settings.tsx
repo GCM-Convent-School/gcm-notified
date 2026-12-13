@@ -4,6 +4,7 @@ import { api } from '../api';
 import { Badge, Card, ErrorNote, Field, PageHeader, Toggle, useLoad, useToast } from '../components/ui';
 import { MessageTypes } from './settings/MessageTypes';
 import { ApiTab } from './settings/ApiTab';
+import { MetaTab } from './settings/MetaTab';
 import { CallsTab, WaCheckTab } from './settings/NumbersTabs';
 
 const TABS = [
@@ -15,6 +16,7 @@ const TABS = [
   { key: 'wacheck', label: 'WhatsApp check', hint: 'Who is on WhatsApp' },
   { key: 'alerts', label: 'Alerts', hint: 'When something goes wrong' },
   { key: 'api', label: 'API', hint: 'Send from other systems' },
+  { key: 'meta', label: 'Meta Cloud API', hint: 'Official templates, engine switch' },
   { key: 'school', label: 'School system', hint: 'Frappe sync, status' },
 ] as const;
 type Tab = (typeof TABS)[number]['key'];
@@ -45,7 +47,10 @@ export default function Settings() {
     t[keys[keys.length - 1]] = value; return n;
   });
   const save = async () => {
-    try { const r = await api.put('/settings', s); setS(r); setSaved(JSON.stringify(r)); toast('Settings saved'); return true; } catch (e) { toast((e as Error).message, 'error'); return false; }
+    try {
+      // Engines and the schedules are saved by their own screens; sending this page's older copy would undo them
+      const { engines: _e, marksWeekly: _w, marksReport: _m, feesReport: _f, birthdays: _b, ...rest } = s;
+      const r = await api.put('/settings', rest); setS(r); setSaved(JSON.stringify(r)); toast('Settings saved'); return true; } catch (e) { toast((e as Error).message, 'error'); return false; }
   };
   const testAlert = async () => { if (dirty && !(await save())) return; try { await api.post('/settings/test-alert'); toast('Test alert sent — check WhatsApp / email'); } catch (e) { toast((e as Error).message, 'error'); } };
   const sec = (ms: number) => ms / 1000;
@@ -145,6 +150,7 @@ export default function Settings() {
     api: <ApiTab perMinute={s.api.perMinute} onPerMinute={(n) => set('api.perMinute', n)}
       expireMinutes={s.api.expireMinutes ?? 30} onExpireMinutes={(n) => set('api.expireMinutes', n)}
       speed={s.api.speed ?? 'normal'} onSpeed={(v) => set('api.speed', v)} />,
+    meta: <MetaTab />,
     school: (
       <Stack>
         <Card title="Frappe sync">

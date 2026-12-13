@@ -7,6 +7,8 @@ import { checkTemplate, phonesFor, RecipientMode, renderMessage, StudentRow, stu
 import { buildFees, fmtDate, rupees, StudentVars } from './build';
 import { localDay } from '../campaigns/schedule';
 import { MarksService, Statement, TestFilter } from './marks.service';
+import { MetaService } from '../meta/meta.service';
+import { fillParams, previewText, TEMPLATE_FOR, TEMPLATES, type Use } from '../meta/templates';
 
 type Kind = 'marks' | 'fees' | 'birthday';
 const TYPE: Record<Kind, 'academic' | 'fees' | 'greeting'> = { marks: 'academic', fees: 'fees', birthday: 'greeting' };
@@ -24,6 +26,7 @@ export interface FeesFilter { groupIds?: number[]; dueBy?: string | null; minAmo
 
 export interface CampaignSpec {
   kind: Kind; ref: string; label: string; template: string; numberIds: number[];
+  use: Use;                          // which engine switch applies (Settings → engines)
   data: Map<number, StudentVars>;
   auto?: boolean;                    // sent by a schedule (Daily Marks Report / fee reminders / birthdays), not by hand
   quietHours?: boolean;              // false = send even during quiet hours (midnight birthday wishes)
@@ -39,7 +42,16 @@ export class OneClickService {
 
   constructor(
     private readonly db: Db, private readonly marks: MarksService, private readonly settings: SettingsService, private readonly campaigns: CampaignsService,
+    private readonly meta: MetaService,
   ) {}
+
+  /** Numbers an automatic run sends from: none on the Meta engine, else every connected number set for automatic use. */
+  async senders(use: Use): Promise<number[]> {
+    if ((await this.settings.get()).engines[use] === 'meta') return [];
+    const numbers = await this.db.query<{ id: number }>(`select id from wa_numbers where status='WORKING' and not paused and auto_use order by id`);
+    if (!numbers.length) throw new BadRequestException('No connected WhatsApp number is available to send from');
+    return numbers.map((n) => n.id);
+  }
 
   /** Who a kind goes to: marks both parents, fees the father. Pacing and quiet hours come from the message type. */
   private async mode(kind: Kind) {
@@ -142,7 +154,14 @@ export class OneClickService {
     // No usable number: still preview with the student's details (the parent name stays empty)
     const vars = r?.vars ?? { student_name: st!.student_name, first_name: st!.student_name.split(/\s+/)[0], admission_no: st!.admission_no,
       class: st!.program ?? '', section: st!.section ?? '', father_name: st!.father_name ?? '', mother_name: st!.mother_name ?? '', parent_name: '', ...v.vars };
-    return { to: r?.display ?? `${st!.student_name} (no number)`, text: renderMessage(b.template, vars) };
+    const to = r?.display ?? `${st!.student_name} (no number)`;
+    // Meta engine: parents get the approved template, not this text
+    const use: Use = f.kind === 'marks' ? 'marks_manual' : f.kind === 'fees' ? 'fees' : 'birthday';
+    if (s.engines[use] === 'meta') {
+      const def = TEMPLATES[TEMPLATE_FOR[use]];
+      return { to, text: previewText(def, fillParams(def, vars)), engine: 'meta', template: def.name };
+    }
+    return { to, text: renderMessage(b.template, vars), engine: 'waha' };
   }
 
   /** Creates the campaign (type Academic / Fees), launches it, and remembers who was notified. */
@@ -153,14 +172,16 @@ export class OneClickService {
     const template = String(b.template ?? '').trim();
     if (!template) throw new BadRequestException('The message is empty');
     try { checkTemplate(template); } catch (e) { throw new BadRequestException((e as Error).message); }
-    if (!(b.numberIds ?? []).length) throw new BadRequestException('Choose at least one number to send from');
+    const use: Use = f.kind === 'marks' ? 'marks_manual' : 'fees';
+    const onMeta = (await this.settings.get()).engines[use] === 'meta';
+    if (!onMeta && !(b.numberIds ?? []).length) throw new BadRequestException('Choose at least one number to send from');
 
     if (b.saveTemplate) {
       const s = await this.settings.get();
       await this.settings.update(f.kind === 'marks' ? { marksReport: { ...s.marksReport, template } } : { oneClick: { ...s.oneClick, fees: { template } } });
     }
     const data = new Map(ids.map((id) => [id, f.data.get(id)!]));
-    const r = await this.createCampaign({ kind: f.kind, ref: f.ref, label: f.label, template, numberIds: b.numberIds, data });
+    const r = await this.createCampaign({ kind: f.kind, ref: f.ref, label: f.label, template, numberIds: onMeta ? [] : b.numberIds, data, use });
     if (f.kind === 'marks') await this.marks.recordSent(data as Map<number, Statement>, r.campaignId, null);
     await this.db.event('campaign', `Special notification: ${f.label} sent for ${data.size} students`);
     return r;
@@ -168,6 +189,7 @@ export class OneClickService {
 
   /** Creates the campaign (type Academic / Fees), one row per student with their variables, and launches it. */
   async createCampaign(spec: CampaignSpec) {
+    const metaTemplate = await this.meta.templateFor(spec.use);   // throws if Meta is chosen but not ready, before anything is created
     const { type, mode } = await this.mode(spec.kind);
     const known = await this.settings.messageType(type.key);
     const name = `${type.icon} ${spec.label} · ${fmtDate(localDay(new Date()))}`;
@@ -177,6 +199,7 @@ export class OneClickService {
       recipient_mode: mode, body: spec.template, number_ids: spec.numberIds, per_child: true,
     });
     if (spec.quietHours === false) await this.campaigns.update(c!.id, { respect_quiet_hours: false });
+    if (metaTemplate) await this.db.query(`update campaigns set engine='meta', meta_template=$2 where id=$1`, [c!.id, JSON.stringify(metaTemplate)]);
     const students = await this.db.query<{ id: number; admission_no: string }>('select id, admission_no from students where id = any($1)', [[...spec.data.keys()]]);
     const columns = [...new Set(students.flatMap((x) => Object.keys(spec.data.get(x.id)!.vars)))];
     await this.db.tx(async (tx) => {
@@ -207,6 +230,10 @@ export class OneClickService {
          select 'run', id, null, 'Daily Marks Report', case when ok then 'nothing to send' when ok is null then 'running' else 'failed' end,
                 0, 0, 0, 0, 0, 0, started_at, 'marks', true, summary
          from marks_runs where campaign_id is null
+         union all
+         select 'run', id, null, 'Weekly Marks Report', case when ok then 'nothing to send' when ok is null then 'running' else 'failed' end,
+                0, 0, 0, 0, 0, 0, started_at, 'marks', not manual, summary
+         from marks_weekly_runs where campaign_id is null
          union all
          select 'run', id, null, 'Fee reminders', case when ok then 'nothing to send' when ok is null then 'running' else 'failed' end,
                 0, 0, 0, 0, 0, 0, started_at, 'fees', true, summary

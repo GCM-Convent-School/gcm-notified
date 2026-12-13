@@ -85,10 +85,9 @@ export class FeesReportService {
     const base = { dueBy, students: data.size, noFather, notInApp, total, campaignId: null as number | null, messages: 0 };
     if (!data.size || data.size === noFather) return { ...base, students: data.size - noFather };   // nobody to remind
 
-    const numbers = await this.db.query<{ id: number }>(`select id from wa_numbers where status='WORKING' and not paused and auto_use order by id`);
-    if (!numbers.length) throw new BadRequestException('No connected WhatsApp number is available to send from');
+    const numberIds = await this.oneClick.senders('fees');
     const label = `Fee reminder${dueBy ? ` (due by ${fmtDate(dueBy)})` : ''}`;
-    const r = await this.oneClick.createCampaign({ kind: 'fees', ref: 'fees', label, template: s.oneClick.fees.template, numberIds: numbers.map((n) => n.id), data, auto: true });
+    const r = await this.oneClick.createCampaign({ kind: 'fees', ref: 'fees', label, template: s.oneClick.fees.template, numberIds, use: 'fees', data, auto: true });
     await this.db.event('campaign', `Fee reminders: ${data.size - noFather} students, ${total} outstanding (${r.total} messages)`);
     return { ...base, students: data.size - noFather, campaignId: r.campaignId, messages: r.total };
   }

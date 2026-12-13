@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { api, fmtDate } from '../api';
 import { Badge, Card, Field, Toggle, useLoad, useToast } from '../components/ui';
+import { EngineSwitch } from '../components/engine';
 import { ListPicker } from './CampaignEditor';
 import type { GroupNode } from './Contacts';
 
@@ -71,6 +72,7 @@ export function DailyMarksReport() {
         </div>
         <div className="pt-1"><Toggle checked={saved.enabled} onChange={toggle} label={saved.enabled ? 'On' : 'Off'} /></div>
       </div>
+      <div className="mt-3 rounded-lg bg-slate-50 px-3 py-2"><EngineSwitch use="marks_daily" /></div>
 
       <div className="mt-4 grid gap-4 md:grid-cols-[auto_1fr_auto]">
         <Field label="Start sending at"><input type="time" className="input w-32" value={draft.time} onChange={(e) => set({ time: e.target.value })} /></Field>
@@ -132,6 +134,113 @@ export function DailyMarksReport() {
                   : r.summary?.students ? <span className="text-sm">{r.summary.students} students · {r.summary.messages} msgs</span> : <span className="text-xs text-slate-500">no new marks</span>}</td>
                 <td className="text-xs text-slate-600">{r.summary?.tests?.join(', ') || '—'}</td>
                 <td className="text-xs text-amber-700">{[...(r.summary?.held ?? []), ...(r.summary?.corrections ?? []).map((c) => `changed: ${c}`)].join(' · ') || '—'}</td>
+                <td>{r.campaign_id && <Link to={`/campaigns/${r.campaign_id}`} className="text-xs text-brand-700 hover:underline">report →</Link>}</td>
+              </tr>))}</tbody>
+          </table>
+        </details>
+      )}
+    </Card>
+  );
+}
+
+interface WeeklySettings { enabled: boolean; day: number; time: string; skipHolidays: boolean; template: string }
+interface WeeklyRun {
+  id: number; run_day: string; started_at: string; ok: boolean | null; manual: boolean; campaign_id: number | null;
+  summary: { students?: number; messages?: number; tests?: string[]; period?: string; notInApp?: number; error?: string } | null;
+}
+interface WeeklyStatus { settings: WeeklySettings; running: boolean; nextRuns: string[]; runs: WeeklyRun[] }
+const FULL_DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+
+/** Weekly Marks Report: one summary per student of everything marked that week, ranked on the week's total. */
+export function WeeklyMarksReport() {
+  const toast = useToast();
+  const st = useLoad(() => api.get<WeeklyStatus>('/oneclick/marks-weekly'), [], 30_000);
+  const [draft, setDraft] = useState<WeeklySettings | null>(null);
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => { if (st.data && !draft) setDraft(st.data.settings); }, [st.data]);
+  if (!st.data || !draft) return <Card title="🗓 Weekly Marks Report"><p className="text-sm text-slate-500">{st.error ?? 'Loading…'}</p></Card>;
+
+  const saved = st.data.settings;
+  const dirty = JSON.stringify(draft) !== JSON.stringify(saved);
+  const set = (p: Partial<WeeklySettings>) => setDraft({ ...draft, ...p });
+  const save = async (patch: Partial<WeeklySettings>, msg: string) => {
+    setBusy(true);
+    try { const r = await api.put<WeeklyStatus>('/oneclick/marks-weekly', patch); st.setData(r); setDraft(r.settings); toast(msg); }
+    catch (e) { toast((e as Error).message, 'error'); } finally { setBusy(false); }
+  };
+  const toggle = (on: boolean) => {
+    if (on && !confirm(`Turn on the Weekly Marks Report?\n\nEvery ${FULL_DAYS[draft.day]} at ${draft.time}, both parents get one summary of all tests marked in the last 7 days, with the class rank on the week's total when it is fair.`)) return;
+    save({ ...draft, enabled: on }, on ? 'Weekly Marks Report is on' : 'Weekly Marks Report is off');
+  };
+  const runNow = async () => {
+    if (!confirm("Send this week's summary now (marks added in the last 7 days)? The scheduled one still goes out.")) return;
+    setBusy(true);
+    try { const r = await api.post('/oneclick/marks-weekly/run'); toast(r.students ? `Sending for ${r.students} students (${r.messages} messages)` : 'No marks added this week'); st.reload(); }
+    catch (e) { toast((e as Error).message, 'error'); st.reload(); } finally { setBusy(false); }
+  };
+  const last = st.data.runs[0];
+
+  return (
+    <Card>
+      <div className="flex flex-wrap items-start gap-4">
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-2">
+            <h2 className="text-base font-semibold text-slate-900">🗓 Weekly Marks Report</h2>
+            <Badge tone={saved.enabled ? 'green' : 'slate'}>{saved.enabled ? 'On' : 'Off'}</Badge>
+            {st.data.running && <Badge tone="amber">Running…</Badge>}
+          </div>
+          <p className="mt-1 text-sm text-slate-600">
+            Once a week, <b>both parents</b> get one summary of every test marked that week — the week's total and the class rank on it when it is fair (same rank rules as the daily report).
+            Works alongside the daily report, or on its own.
+          </p>
+          <p className="mt-1 text-xs text-slate-500">
+            {saved.enabled ? <>Next: {st.data.nextRuns.length ? st.data.nextRuns.map((d) => fmtDate(d)).join(' · ') : 'none soon'}</> : 'Off — nothing is sent automatically.'}
+            {last && <> · Last run {fmtDate(last.started_at)}: {last.ok === false ? <span className="text-red-600">failed — {last.summary?.error}</span> : last.summary?.students ? `${last.summary.students} students` : 'no marks that week'}</>}
+          </p>
+        </div>
+        <div className="pt-1"><Toggle checked={saved.enabled} onChange={toggle} label={saved.enabled ? 'On' : 'Off'} /></div>
+      </div>
+      <div className="mt-3 rounded-lg bg-slate-50 px-3 py-2"><EngineSwitch use="marks_weekly" /></div>
+
+      <div className="mt-4 grid gap-4 md:grid-cols-[auto_auto_1fr_auto]">
+        <Field label="Day">
+          <select className="input w-40" value={draft.day} onChange={(e) => set({ day: Number(e.target.value) })}>
+            {FULL_DAYS.map((d, i) => <option key={d} value={i}>{d}</option>)}
+          </select>
+        </Field>
+        <Field label="Send at"><input type="time" className="input w-32" value={draft.time} onChange={(e) => set({ time: e.target.value })} /></Field>
+        <div className="pt-6"><Toggle checked={draft.skipHolidays} onChange={(v) => set({ skipHolidays: v })} label="Skip if it is a school holiday" /></div>
+        <div className="flex flex-col items-end gap-2">
+          <button className="btn-secondary" disabled={busy || st.data.running} onClick={runNow}>Send now</button>
+          <button className="btn-ghost text-xs" onClick={() => setOpen(!open)}>{open ? 'Hide message' : 'Message'} {open ? '▴' : '▾'}</button>
+        </div>
+      </div>
+      {open && (
+        <div className="mt-4 border-t border-slate-100 pt-4">
+          <Field label="Message (WAHA)" hint={<>Fields: <code>{'{{period}}'}</code> (the week) <code>{'{{marks}}'}</code> <code>{'{{total}}'}</code> <code>{'{{max}}'}</code> <code>{'{{percent}}'}</code> <code>{'{{rank_line}}'}</code> <code>{'{{student_name}}'}</code> <code>{'{{section}}'}</code>. On the Meta Cloud API the approved template <code>gcm_marks_weekly</code> is sent instead.</>}>
+            <textarea className="input h-64 font-mono text-[13px]" value={draft.template} onChange={(e) => set({ template: e.target.value })} />
+          </Field>
+        </div>
+      )}
+      {dirty && (
+        <div className="mt-4 flex items-center justify-end gap-2">
+          <button className="btn-ghost" onClick={() => setDraft(saved)}>Undo changes</button>
+          <button className="btn-primary" disabled={busy} onClick={() => save(draft, 'Saved')}>Save</button>
+        </div>
+      )}
+      {st.data.runs.length > 0 && (
+        <details className="mt-4 border-t border-slate-100 pt-3">
+          <summary className="cursor-pointer text-sm font-medium text-slate-700">Last runs</summary>
+          <table className="table mt-2">
+            <thead><tr><th>When</th><th>Week</th><th>Result</th><th>Tests</th><th /></tr></thead>
+            <tbody>{st.data.runs.map((r) => (
+              <tr key={r.id}>
+                <td className="whitespace-nowrap text-xs">{fmtDate(r.started_at)}{r.manual && <div className="text-slate-500">send now</div>}</td>
+                <td className="whitespace-nowrap text-xs">{r.summary?.period ?? '—'}</td>
+                <td>{r.ok === null ? <Badge tone="amber">running</Badge> : !r.ok ? <span className="text-xs text-red-600">{r.summary?.error}</span>
+                  : r.summary?.students ? <span className="text-sm">{r.summary.students} students · {r.summary.messages} msgs</span> : <span className="text-xs text-slate-500">no marks</span>}</td>
+                <td className="text-xs text-slate-600">{r.summary?.tests?.join(', ') || '—'}</td>
                 <td>{r.campaign_id && <Link to={`/campaigns/${r.campaign_id}`} className="text-xs text-brand-700 hover:underline">report →</Link>}</td>
               </tr>))}</tbody>
           </table>

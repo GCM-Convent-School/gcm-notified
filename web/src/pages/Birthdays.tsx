@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { api, fmtDate } from '../api';
 import { Badge, Card, Empty, Field, Toggle, useLoad, useToast } from '../components/ui';
+import { EngineSwitch } from '../components/engine';
 
 interface Settings { enabled: boolean; time: string; templates: string[] }
 interface Kid { id: number; name: string; class: string | null; section: string | null; dob: string; age: string; age_th: string; wished: boolean; parents: string[] }
@@ -109,6 +110,7 @@ export function BirthdayWishes() {
           </div>
           <div className="pt-1"><Toggle checked={s.enabled} onChange={toggle} label={s.enabled ? 'On' : 'Off'} /></div>
         </div>
+        <div className="mt-3 rounded-lg bg-slate-50 px-3 py-2"><EngineSwitch use="birthday" /></div>
         <div className="mt-4 flex flex-wrap items-end gap-4">
           <Field label="Send at" hint="00:01 = just after midnight on the birthday">
             <input type="time" className="input w-32" value={draft.time} onChange={(e) => set({ time: e.target.value })} />

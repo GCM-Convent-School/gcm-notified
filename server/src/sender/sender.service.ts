@@ -125,7 +125,7 @@ export class SenderService implements OnApplicationBootstrap, OnModuleDestroy {
     const msg = await this.db.one<MessageRow>(`
       with next as (
         select m.id from messages m left join campaigns c on c.id = m.campaign_id
-        where m.status = 'queued'
+        where m.status = 'queued' and m.template is null   -- Meta Cloud API messages go through MetaService
           and (m.not_before is null or m.not_before <= now())
           and (m.campaign_id is null or c.status = 'running')
           and ((m.fixed_number and m.number_id = $1) or (not m.fixed_number and $1 = any(c.number_ids)))

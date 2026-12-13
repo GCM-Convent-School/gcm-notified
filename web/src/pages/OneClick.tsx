@@ -6,7 +6,8 @@ import { Phone, RevealAll, WaMark } from '../components/phone';
 import { SCHOOL_LABEL } from '../components/rules';
 import { ListPicker } from './CampaignEditor';
 import type { GroupNode } from './Contacts';
-import { DailyMarksReport, MarksPick, MarksPicker } from './MarksReport';
+import { DailyMarksReport, MarksPick, MarksPicker, WeeklyMarksReport } from './MarksReport';
+import { EnginesCard, EngineSwitch, useMeta } from '../components/engine';
 import { FeesReminders } from './FeesReport';
 import { BirthdayManual, BirthdayWishes } from './Birthdays';
 
@@ -46,7 +47,7 @@ interface HistoryRow {
   total: number; sent: number; read: number; failed: number; created_at: string;
 }
 const AUTO: Record<Kind, { title: string; status: string }> = {
-  marks: { title: 'Daily Marks Report', status: '/oneclick/marks-report' },
+  marks: { title: 'Daily Marks Report', status: '/oneclick/marks-report' },   // the weekly one has its own card inside
   fees: { title: 'Fee reminders', status: '/oneclick/fees-report' },
   birthday: { title: 'Birthday wishes', status: '/oneclick/birthdays' },
 };
@@ -67,7 +68,7 @@ export default function OneClick() {
               <button key={k} onClick={() => setParams({ kind, tab: k })} className={`rounded-lg px-4 py-1.5 ${tab === k ? 'bg-white font-semibold text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'}`}>{l}</button>))}
           </div>
           {tab === 'auto'
-            ? (kind === 'marks' ? <DailyMarksReport /> : kind === 'fees' ? <FeesReminders /> : <BirthdayWishes />)
+            ? (kind === 'marks' ? <><DailyMarksReport /><WeeklyMarksReport /></> : kind === 'fees' ? <FeesReminders /> : <BirthdayWishes />)
             : kind === 'birthday' ? <BirthdayManual /> : <Flow key={kind} kind={kind} />}
           <History kind={kind} />
         </div>
@@ -82,6 +83,7 @@ function Home({ onPick }: { onPick: (k: Kind) => void }) {
       <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
         {(Object.keys(KINDS) as Kind[]).map((k) => <KindCard key={k} kind={k} onPick={() => onPick(k)} />)}
       </div>
+      <EnginesCard />
       <History />
     </div>
   );
@@ -168,6 +170,9 @@ function Flow({ kind }: { kind: Kind }) {
   const [numberIds, setNumberIds] = useState<number[]>([]);
   const [sending, setSending] = useState(false);
   const text = useRef<HTMLTextAreaElement>(null);
+  const meta = useMeta();
+  const use = kind === 'marks' ? 'marks_manual' : 'fees';
+  const onMeta = meta?.config.engines[use] === 'meta';
 
   useEffect(() => {
     if (numbers && !numberIds.length) setNumberIds(numbers.filter((n) => n.status === 'WORKING' && !n.paused && n.auto_use !== false).map((n) => n.id));
@@ -195,7 +200,7 @@ function Flow({ kind }: { kind: Kind }) {
         .then((r) => { setPreview(r); setPreviewErr(null); }).catch((e) => setPreviewErr((e as Error).message));
     }, 300);
     return () => clearTimeout(t);
-  }, [data?.fetchId, focus, template]);
+  }, [data?.fetchId, focus, template, onMeta]);
 
   const rows = useMemo(() => {
     const needle = q.trim().toLowerCase();
@@ -312,7 +317,15 @@ function Flow({ kind }: { kind: Kind }) {
           {data.rows.length > 0 && (
             <Card>
               <StepHead n={3} title="Message & send" />
+              <div className="mb-4 rounded-lg bg-slate-50 px-3 py-2"><EngineSwitch use={use} /></div>
               <div className="grid gap-5 lg:grid-cols-2">
+                {onMeta ? (
+                  <div className="rounded-lg border border-blue-200 bg-blue-50 px-4 py-3 text-sm text-blue-900">
+                    <p className="font-medium">Sending with the Meta Cloud API</p>
+                    <p className="mt-1">Parents get Meta's approved template, filled in with each student's details — the preview shows exactly what they will read.
+                      The message text can't be edited here; switch to WAHA to write your own.</p>
+                  </div>
+                ) : (
                 <div>
                   <div className="mb-1.5 flex flex-wrap gap-1">
                     {K.vars.map(([v, l]) => <button key={v} type="button" onClick={() => insertVar(v)} className="rounded bg-slate-100 px-1.5 py-0.5 text-xs text-slate-700 hover:bg-brand-50 hover:text-brand-800" title={`Insert {{${v}}}`}>{l}</button>)}
@@ -323,6 +336,7 @@ function Flow({ kind }: { kind: Kind }) {
                     <label className="flex items-center gap-1.5"><input type="checkbox" checked={saveTpl} onChange={(e) => setSaveTpl(e.target.checked)} />Remember this message for next time</label>
                   </div>
                 </div>
+                )}
                 <div>
                   <span className="label">Preview {preview && <span className="font-normal text-slate-500">— {preview.to}</span>}</span>
                   <div className="rounded-xl bg-[#e7ded4] p-3">
@@ -330,7 +344,7 @@ function Flow({ kind }: { kind: Kind }) {
                       {previewErr ? <span className="text-red-700">{previewErr}</span> : preview ? <WaText text={preview.text} /> : <span className="text-slate-500">Click a student to preview their message</span>}
                     </div>
                   </div>
-                  <div className="mt-4">
+                  {!onMeta && <div className="mt-4">
                     <span className="label">Send from</span>
                     <div className="flex flex-wrap gap-2">
                       {numbers?.map((n) => {
@@ -343,11 +357,11 @@ function Flow({ kind }: { kind: Kind }) {
                           </button>);
                       })}
                     </div>
-                  </div>
-                  <button className="btn-primary mt-5 w-full py-2.5 text-base" disabled={sending || !sel.size || !numberIds.length || !template.trim() || !!previewErr} onClick={send}>
+                  </div>}
+                  <button className="btn-primary mt-5 w-full py-2.5 text-base" disabled={sending || !sel.size || (!onMeta && !numberIds.length) || !template.trim() || !!previewErr} onClick={send}>
                     {sending ? 'Starting…' : sel.size ? `Send to ${parentsCount} parent${parentsCount === 1 ? '' : 's'} (${sel.size} student${sel.size === 1 ? '' : 's'})` : 'Select students to send'}
                   </button>
-                  <p className="mt-2 text-center text-xs text-slate-500">Goes out with the safe pacing of the {data.type.name} type; quiet hours pause it at night. Progress opens next.</p>
+                  <p className="mt-2 text-center text-xs text-slate-500">{onMeta ? 'Goes out through the Meta Cloud API' : <>Goes out with the safe pacing of the {data.type.name} type</>}; quiet hours pause it at night. Progress opens next.</p>
                 </div>
               </div>
             </Card>

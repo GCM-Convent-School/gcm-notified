@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { api, fmtDate } from '../api';
 import { Badge, Card, Field, Toggle, useLoad, useToast } from '../components/ui';
+import { EngineSwitch } from '../components/engine';
 
 interface FeesSettings {
   enabled: boolean; time: string; repeat: 'weekly' | 'every'; days: number[]; every: number; startDate: string;
@@ -67,6 +68,7 @@ export function FeesReminders() {
         </div>
         <div className="pt-1"><Toggle checked={s.enabled} onChange={toggle} label={s.enabled ? 'On' : 'Off'} /></div>
       </div>
+      <div className="mt-3 rounded-lg bg-slate-50 px-3 py-2"><EngineSwitch use="fees" /></div>
 
       <div className="mt-4 grid gap-4 md:grid-cols-[auto_1fr_auto]">
         <Field label="Send at"><input type="time" className="input w-32" value={draft.time} onChange={(e) => set({ time: e.target.value })} /></Field>
