@@ -221,7 +221,7 @@ test('clearQueued drops only waiting API messages and reports the count', async 
   const api = new ApiService(db, mockSettings, new ApiMediaService(db));
   assert.deepEqual(await api.clearQueued(), { cleared: 3 });
   assert.match(sql, /status = 'queued' and api_key_id is not null/);
-  assert.deepEqual(params, [null, null, 'Cleared from the queue by an admin']);
+  assert.deepEqual(params, [null, null, 'Cleared from the queue by an admin', false]);
   await api.clearQueued(4);
   assert.deepEqual(params?.slice(0, 2), [4, null]);
 });
@@ -248,4 +248,28 @@ test('clearing through the API only touches that key\'s own waiting messages', a
   assert.match(call.params[2], /through the API by "ERP"/);
   await api.clearQueued(3);
   assert.deepEqual(call.params.slice(0, 2), [3, null]);              // dashboard: all keys, one number
+});
+
+test('template params: a list or {"1": …}, cleaned for Meta, and counted against the template', async () => {
+  const { templateParams, fillTemplate } = await import('./public-api');
+  assert.deepEqual(templateParams(['Aarav', 6000], 2), ['Aarav', '6000']);
+  assert.deepEqual(templateParams({ 2: 'b', 1: 'a' }, 2), ['a', 'b']);
+  assert.deepEqual(templateParams('["x","y"]', 2), ['x', 'y']);                         // form field holding JSON
+  assert.deepEqual(templateParams(['• Maths: 18/20\n• Science: 15/20'], 1), ['Maths: 18/20; Science: 15/20']);
+  assert.deepEqual(templateParams(undefined, 0), []);
+  assert.throws(() => templateParams(['a'], 2), (e: any) => e.getResponse().error === 'invalid_params');
+  assert.throws(() => templateParams(['a', ' '], 2), (e: any) => /\{\{2\}\} is empty/.test(e.getResponse().message));
+  assert.throws(() => templateParams({ name: 'a' }, 1), (e: any) => e.getResponse().error === 'invalid_params');
+  assert.equal(fillTemplate('Hi {{1}}, due {{2}}.', 't', ['A', '₹5']), 'Hi A, due ₹5.');
+  assert.equal(fillTemplate(null, 'promo', ['A', 'B']), '[promo] A | B');
+});
+
+test('clearing only Meta messages adds that condition', async () => {
+  let params: any[] = [];
+  const db = { async query(_s: string, p: any[]) { params = p; return [{ id: 1 }]; }, async one() { return null; }, async event() {} } as any;
+  const api = new ApiService(db, mockSettings, new ApiMediaService(db));
+  assert.deepEqual(await api.clearQueued(undefined, undefined, true), { cleared: 1 });
+  assert.equal(params[3], true);
+  await api.clearQueued(2);
+  assert.equal(params[3], false);
 });

@@ -5,14 +5,17 @@ import { Phone } from '../../components/phone';
 
 const ERRORS: [number, string, string][] = [
   [400, 'invalid_phone · message_required · message_too_long · caption_too_long · invalid_image · invalid_image_url', 'Fix the request'],
+  [400, 'invalid_params · template_with_image', 'Template: give one non-empty value per {{n}} slot; templates carry no image'],
   [401, 'missing_api_key · invalid_api_key', 'Check the key (or it was revoked)'],
   [404, 'number_not_found · image_not_found', 'The "number" or "image_id" you passed is not in GCM Notified'],
+  [404, 'template_not_approved', 'No approved Meta template with that name / language — see GET /api/v1/templates'],
   [409, 'number_not_active · number_paused · opted_out', 'Pick another number / the person replied STOP'],
   [413, 'image_too_large', 'Images can be at most 5 MB'],
   [415, 'unsupported_image_type', 'Send a JPG, PNG or WEBP image'],
   [422, 'not_on_whatsapp · image_download_failed', 'The phone is not on WhatsApp / your image_url could not be downloaded'],
   [429, 'rate_limited', 'Too many requests this minute'],
   [503, 'no_active_number', 'No current active number — connect one in Numbers'],
+  [503, 'meta_not_configured', 'The Meta Cloud API is not set up (Settings → Meta Cloud API)'],
 ];
 
 function Code({ children }: { children: string }) {
@@ -38,7 +41,7 @@ export function ApiTab({ perMinute, onPerMinute, expireMinutes, onExpireMinutes,
   const keys = useLoad(() => api.get<any[]>('/api-keys'), []);
   const numbers = useLoad(() => api.get<any[]>('/api-keys/numbers'), []);
   const recent = useLoad(() => api.get<any[]>('/api-keys/recent'), [], 15_000);
-  const queued = useLoad(() => api.get<{ total: number; oldest: string | null; byNumber: { number_id: number | null; label: string | null; n: number; oldest: string }[] }>('/api-keys/queued'), [], 10_000);
+  const queued = useLoad(() => api.get<{ total: number; oldest: string | null; byNumber: { number_id: number | null; label: string | null; meta: boolean; n: number; oldest: string }[] }>('/api-keys/queued'), [], 10_000);
   const [clearing, setClearing] = useState(false);
   const [name, setName] = useState('');
   const [created, setCreated] = useState<{ name: string; key: string } | null>(null);
@@ -53,12 +56,13 @@ export function ApiTab({ perMinute, onPerMinute, expireMinutes, onExpireMinutes,
     try { await api.del(`/api-keys/${k.id}`); keys.reload(); toast('Key revoked'); } catch (e) { toast((e as Error).message, 'error'); }
   };
 
-  const clear = async (numberId?: number, label?: string | null) => {
-    const n = numberId === undefined ? queued.data?.total : queued.data?.byNumber.find((r) => r.number_id === numberId)?.n;
+  const clear = async (numberId?: number | 'meta', label?: string | null) => {
+    const n = numberId === undefined ? queued.data?.total : numberId === 'meta' ? queued.data?.byNumber.filter((r) => r.meta).reduce((a, r) => a + r.n, 0)
+      : queued.data?.byNumber.find((r) => r.number_id === numberId)?.n;
     if (!confirm(`Clear ${n} waiting message${n === 1 ? '' : 's'}${label ? ` for "${label}"` : ''}? They will not be sent. The systems that sent them are not told — they can send again if still needed.`)) return;
     setClearing(true);
     try {
-      const r = await api.post<{ cleared: number }>('/api-keys/clear-queue', numberId === undefined ? {} : { number_id: numberId });
+      const r = await api.post<{ cleared: number }>('/api-keys/clear-queue', numberId === undefined ? {} : numberId === 'meta' ? { meta: true } : { number_id: numberId });
       toast(`Cleared ${r.cleared} message${r.cleared === 1 ? '' : 's'}`); queued.reload(); recent.reload();
     } catch (e) { toast((e as Error).message, 'error'); } finally { setClearing(false); }
   };
@@ -77,11 +81,11 @@ export function ApiTab({ perMinute, onPerMinute, expireMinutes, onExpireMinutes,
             <table className="table">
               <thead><tr><th>Number</th><th className="text-right">Waiting</th><th>Oldest</th><th /></tr></thead>
               <tbody>{queued.data.byNumber.map((r) => (
-                <tr key={r.number_id ?? 0}>
+                <tr key={`${r.number_id ?? 0}-${r.meta}`}>
                   <td>{r.label ?? '—'}</td>
                   <td className="text-right tabular-nums">{r.n}</td>
                   <td className="text-xs text-slate-500">{fmtDate(r.oldest)}</td>
-                  <td className="text-right">{r.number_id !== null && <button className="btn-ghost text-xs" disabled={clearing} onClick={() => clear(r.number_id!, r.label)}>Clear</button>}</td>
+                  <td className="text-right">{(r.number_id !== null || r.meta) && <button className="btn-ghost text-xs" disabled={clearing} onClick={() => clear(r.meta ? 'meta' : r.number_id!, r.label)}>Clear</button>}</td>
                 </tr>))}</tbody>
             </table>
           </div>
@@ -123,6 +127,10 @@ export function ApiTab({ perMinute, onPerMinute, expireMinutes, onExpireMinutes,
       <Card title="Send a message / Webhook">
         <div className="space-y-4 text-sm">
           <p className="text-slate-600">
+            There are two ways to send: <b>a message</b> (your own text, optionally with an image) through the school's connected WhatsApp numbers (WAHA),
+            or <b>an approved template</b> through the Meta Cloud API — see <i>Sending an approved template</i> below. Both use the same address, key, queue and status checks.
+          </p>
+          <p className="text-slate-600">
             Send a message via HTTP POST. You only need to pass the recipient's mobile number and message.
             The sender number is <b>automatically picked from any available connected WhatsApp number</b> using smart load balancing
             (prioritizing numbers with the highest remaining daily quota) unless you explicitly specify a sender number.
@@ -149,6 +157,9 @@ export function ApiTab({ perMinute, onPerMinute, expireMinutes, onExpireMinutes,
               <tr><td className="font-mono text-xs">image_id</td><td>Optional. An image uploaded earlier with <code>POST /api/v1/media</code> — upload once, send to many.</td></tr>
               <tr><td className="font-mono text-xs">number / from</td><td>Optional. If omitted, smart load balancing chooses the best available active number under daily cap.</td></tr>
               <tr><td className="font-mono text-xs">ref</td><td>Optional. Idempotency reference for your message to prevent duplicate sends on retries.</td></tr>
+              <tr><td className="font-mono text-xs">template</td><td>Optional. The name of an approved Meta template — sends through the Meta Cloud API instead (see below). <code>message</code>, images and <code>number</code> are then not used.</td></tr>
+              <tr><td className="font-mono text-xs">params</td><td>With <code>template</code>: the values for its <code>{'{{1}}'}</code>, <code>{'{{2}}'}</code>… slots, in order — <code>["Aarav", "₹6,000"]</code> or <code>{'{"1": "Aarav", "2": "₹6,000"}'}</code>.</td></tr>
+              <tr><td className="font-mono text-xs">language</td><td>With <code>template</code>, optional. The template's language code (default <code>en</code>, or its only language).</td></tr>
               <tr><td className="font-mono text-xs">expires_in</td><td>Optional. Seconds (30 – 86400). If the message hasn't gone out by then it is dropped (<i>skipped</i>) instead of sent late — e.g. 600 for a login code.</td></tr>
             </tbody>
           </table>
@@ -173,20 +184,46 @@ export function ApiTab({ perMinute, onPerMinute, expireMinutes, onExpireMinutes,
 → { "image_id": 57, "filename": "circular.png", "mimetype": "image/png", "size_bytes": 182344, "reused": false }`}</Code>
           <p className="text-slate-600">Answer (<b>202</b>): the message is queued and goes out within seconds, at the pace set under <i>Waiting to send</i>; one that waits longer than its limit is dropped. Check it with <code>GET /api/v1/messages/&lt;id&gt;</code>:</p>
           <Code>{`{ "id": 1234, "status": "queued", "phone": "919876543210", "ref": null,
+  "engine": "waha", "template": null,
   "from": { "id": 2, "label": "School office", "phone": "91…" }, "image": null,
   "created_at": "…", "sent_at": null, "delivered_at": null }`}</Code>
           <p className="text-xs text-slate-500">Status moves queued → sent → delivered → read (or failed / skipped with an <code>error</code>). People who replied STOP are refused. API messages ignore quiet hours — your system decides when to send.</p>
+          <p className="pt-2 font-medium text-slate-800">Sending an approved template (Meta Cloud API)</p>
+          <p className="text-slate-600">
+            Pass <code>template</code> and <code>params</code> instead of <code>message</code>. It goes out from the school's official WhatsApp Business number through Meta —
+            no risk to the WAHA numbers, and it reaches parents who never wrote to the school. Meta only delivers templates it has approved, so the wording is fixed and
+            you only fill the slots. Any template approved for the school's WhatsApp Business Account can be used, including ones made in WhatsApp Manager.
+          </p>
+          <Code>{`curl -X POST ${base}/messages \
+  -H "Authorization: Bearer autosend_YOUR_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "phone": "9876543210",
+    "template": "gcm_fee_reminder",
+    "params": ["₹6,000", "Aarav Sharma", "5TH", "Tuition fee Term 2: ₹4,500; Transport fee Dec: ₹1,500", "10 Dec 2026"],
+    "ref": "fee-2026-12-AARAV"
+  }'`}</Code>
+          <p className="text-slate-600">See which templates you can send and how many values each needs:</p>
+          <Code>{`curl ${base}/templates -H "Authorization: Bearer autosend_YOUR_API_KEY"
+→ { "meta": true, "templates": [
+    { "name": "gcm_fee_reminder", "language": "en", "category": "UTILITY", "params": 5,
+      "body": "Dear Parent,\n\nThis is a reminder that fees of {{1}} are pending for {{2}} ({{3}}).…" } ] }`}</Code>
+          <p className="text-xs text-slate-500">
+            Values can't be empty; new lines in a value become "; " (Meta's rule). The answer and status look the same as for a message, with <code>"engine": "meta"</code> and the template name;
+            <code>ref</code>, <code>expires_in</code> and STOP work the same way. A plain <code>message</code> can't go through Meta — WhatsApp only allows free text to people who wrote to the school in the last 24 hours.
+            Meta charges per template message; UTILITY is the cheapest category.
+          </p>
           <p className="pt-2 font-medium text-slate-800">Clearing your waiting messages</p>
           <p className="text-slate-600">
             If WhatsApp was down and your requests piled up, your system can drop them so they are never sent late.
             Each key only sees and clears <b>its own</b> messages. Messages already being sent are not affected; cleared ones show as <code>skipped</code>.
           </p>
           <Code>{`curl ${base}/queue -H "Authorization: Bearer autosend_YOUR_API_KEY"
-→ { "waiting": 42, "oldest": "…", "by_number": [ { "number_id": 2, "label": "School office", "waiting": 42, "oldest": "…" } ] }
+→ { "waiting": 42, "oldest": "…", "by_number": [ { "number_id": 2, "label": "School office", "engine": "waha", "waiting": 42, "oldest": "…" } ] }
 
 curl -X POST ${base}/queue/clear -H "Authorization: Bearer autosend_YOUR_API_KEY"
 → { "cleared": 42 }`}</Code>
-          <p className="text-xs text-slate-500">Add <code>{'{"number": "2"}'}</code> (id, session or phone) to clear only what waits for one sending number.</p>
+          <p className="text-xs text-slate-500">Add <code>{'{"number": "2"}'}</code> (id, session or phone) to clear only what waits for one sending number, or <code>{'{"number": "meta"}'}</code> for only your Meta template messages.</p>
           <table className="table">
             <thead><tr><th className="w-16">HTTP</th><th>error</th><th>What to do</th></tr></thead>
             <tbody>{ERRORS.map(([c, e, w]) => <tr key={c}><td className="tabular-nums">{c}</td><td className="font-mono text-xs">{e}</td><td className="text-xs">{w}</td></tr>)}</tbody>
@@ -206,7 +243,7 @@ curl -X POST ${base}/queue/clear -H "Authorization: Bearer autosend_YOUR_API_KEY
                 <td className="text-xs text-slate-500">{fmtDate(m.created_at)}</td>
                 <td className="text-xs">{m.key_name}{m.client_ref && <span className="ml-1 text-slate-400">#{m.client_ref}</span>}</td>
                 <td><Phone value={m.phone} />{m.media_id && <a href={`/api/media/${m.media_id}`} target="_blank" rel="noreferrer" className="ml-1.5 text-xs text-brand-700 hover:underline" title="Sent with an image">🖼 image</a>}</td>
-                <td className="text-xs">{m.number_label}</td>
+                <td className="text-xs">{m.number_label}{m.template && <div className="font-mono text-[11px] text-slate-500">{m.template}</div>}</td>
                 <td><Badge tone={statusTone(m.status)}>{m.status}</Badge>{m.error && <div className="mt-0.5 text-xs text-slate-500">{m.error}</div>}</td>
               </tr>))}</tbody>
           </table>

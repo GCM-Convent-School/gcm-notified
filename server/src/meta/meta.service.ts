@@ -130,11 +130,25 @@ export class MetaService implements OnModuleDestroy {
     });
   }
 
-  private async saveStatus(name: string, language: string, status: string, category: string | null, reason: string | null) {
+  private async saveStatus(name: string, language: string, status: string, category: string | null, reason: string | null, body?: string | null) {
+    const params = body ? new Set([...body.matchAll(/{{\s*(\d+)\s*}}/g)].map((m) => m[1])).size : null;
     await this.db.query(
-      `insert into meta_templates(name, language, status, category, reason, checked_at) values ($1,$2,$3,$4,$5,now())
-       on conflict (name, language) do update set status=excluded.status, category=excluded.category, reason=excluded.reason, checked_at=now()`,
-      [name, language, status, category, reason]);
+      `insert into meta_templates(name, language, status, category, reason, body, param_count, checked_at) values ($1,$2,$3,$4,$5,$6,$7,now())
+       on conflict (name, language) do update set status=excluded.status, category=coalesce(excluded.category, meta_templates.category), reason=excluded.reason,
+         body=coalesce(excluded.body, meta_templates.body), param_count=coalesce(excluded.param_count, meta_templates.param_count), checked_at=now()`,
+      [name, language, status, category, reason, body ?? null, params]);
+  }
+
+  async isReady() { return this.ready(await this.cfg()); }
+
+  /** Approved templates the public API may send: ours and any made in WhatsApp Manager. */
+  async approved(): Promise<{ name: string; language: string; category: string | null; body: string | null; params: number | null }[]> {
+    const rows = await this.db.query<{ name: string; language: string; category: string | null; body: string | null; param_count: number | null }>(
+      `select name, language, category, body, param_count from meta_templates where status='APPROVED' order by name, language`);
+    return rows.map((r) => {
+      const def = TEMPLATES[r.name];
+      return { name: r.name, language: r.language, category: r.category, body: r.body ?? def?.body ?? null, params: r.param_count ?? def?.params.length ?? null };
+    });
   }
 
   /** Reads the approval status of our templates from Meta (also runs every 30 minutes while any is pending). */
@@ -142,19 +156,20 @@ export class MetaService implements OnModuleDestroy {
     const c = await this.cfg();
     if (!this.ready(c)) throw new BadRequestException('Save the Meta Cloud API settings first');
     const found = new Set<string>();
-    let next: string | null = `${c.waba_id}/message_templates?fields=name,language,status,category,rejected_reason&limit=100`;
+    let next: string | null = `${c.waba_id}/message_templates?fields=name,language,status,category,rejected_reason,components&limit=100`;
     for (let page = 0; next && page < 20; page++) {
       const r: any = await this.graph(c, next);
       for (const t of r.data ?? []) {
-        if (!TEMPLATES[t.name]) continue;
+        // Every template is kept (the API can send any approved one); the dashboard lists the school's own
         found.add(`${t.name}|${t.language}`);
-        await this.saveStatus(t.name, t.language, t.status, t.category ?? null, t.rejected_reason && t.rejected_reason !== 'NONE' ? t.rejected_reason : null);
+        const body = (t.components ?? []).find((c: any) => c.type === 'BODY')?.text ?? null;
+        await this.saveStatus(t.name, t.language, t.status, t.category ?? null, t.rejected_reason && t.rejected_reason !== 'NONE' ? t.rejected_reason : null, body);
       }
       next = r.paging?.next ? String(r.paging.next).replace(/^https:\/\/graph\.facebook\.com\/v[\d.]+\//, '') : null;
     }
     // Deleted in WhatsApp Manager since we last looked
-    for (const d of Object.values(TEMPLATES)) {
-      if (!found.has(`${d.name}|${d.language}`)) await this.db.query(`delete from meta_templates where name=$1 and language=$2`, [d.name, d.language]);
+    for (const t of await this.db.query<{ name: string; language: string }>('select name, language from meta_templates')) {
+      if (!found.has(`${t.name}|${t.language}`)) await this.db.query(`delete from meta_templates where name=$1 and language=$2`, [t.name, t.language]);
     }
     return this.templates();
   }
@@ -166,7 +181,7 @@ export class MetaService implements OnModuleDestroy {
     if (!this.ready(c)) throw new BadRequestException('Save the Meta Cloud API settings first');
     try {
       const r = await this.graph<{ id: string; status: string; category: string }>(c, `${c.waba_id}/message_templates`, { method: 'POST', body: createPayload(def) });
-      await this.saveStatus(def.name, def.language, r.status ?? 'PENDING', r.category ?? def.category, null);
+      await this.saveStatus(def.name, def.language, r.status ?? 'PENDING', r.category ?? def.category, null, def.body);
       await this.db.event('settings', `Meta template "${def.name}" submitted for approval (${r.category ?? def.category})`);
     } catch (e) {
       // Already there (submitted from WhatsApp Manager or an earlier click): just read its status
@@ -320,7 +335,7 @@ export class MetaService implements OnModuleDestroy {
     for (const entry of body?.entry ?? []) {
       for (const ch of entry.changes ?? []) {
         const v = ch.value ?? {};
-        if (ch.field === 'message_template_status_update' && v.message_template_name && TEMPLATES[v.message_template_name]) {
+        if (ch.field === 'message_template_status_update' && v.message_template_name) {
           await this.saveStatus(v.message_template_name, v.message_template_language ?? 'en', String(v.event ?? '').toUpperCase(), null, v.reason && v.reason !== 'NONE' ? v.reason : null);
           continue;
         }

@@ -13,10 +13,44 @@ import { NumberRow } from '../numbers/numbers.service';
 import { effectiveCap } from '../numbers/warmup';
 import { normalizePhone, toChatId } from '../common/phone';
 import { ApiMediaService, ImageInput, MAX_CAPTION, MAX_IMAGE_BYTES } from './api-media';
+import { MetaService } from '../meta/meta.service';
+import { cleanParam } from '../meta/templates';
 
 const hash = (key: string) => createHash('sha256').update(key).digest('hex');
 const fail = (status: number, error: string, message: string) => new HttpException({ error, message }, status);
 const MAX_TEXT = 4096;
+
+/**
+ * The values for a template's {{1}}, {{2}}… slots: an array (["Aarav", "₹6,000"]) or an object keyed by
+ * slot number ({"1": "Aarav", "2": "₹6,000"}). Meta refuses empty values and new lines, so lists become "a; b".
+ */
+export function templateParams(raw: unknown, expected: number | null): string[] {
+  let list: unknown[];
+  if (raw === undefined || raw === null || raw === '') list = [];
+  else if (Array.isArray(raw)) list = raw;
+  else if (typeof raw === 'object') {
+    const o = raw as Record<string, unknown>;
+    const keys = Object.keys(o);
+    if (keys.some((k) => !/^\d+$/.test(k))) throw fail(400, 'invalid_params', '"params" must be a list, or an object keyed by slot number like {"1": "Aarav"}');
+    list = Array.from({ length: Math.max(0, ...keys.map(Number)) }, (_, i) => o[String(i + 1)]);
+  } else if (typeof raw === 'string') {
+    try { return templateParams(JSON.parse(raw), expected); } catch (e) { if (e instanceof HttpException) throw e; list = [raw]; }   // form field: JSON, or one value
+  } else list = [raw];
+  const out = list.map((v, i) => {
+    const t = v === undefined || v === null ? '' : cleanParam(String(v), '', 1024);
+    if (!t) throw fail(400, 'invalid_params', `Template slot {{${i + 1}}} is empty — Meta does not allow empty values`);
+    return t;
+  });
+  if (expected !== null && out.length !== expected) {
+    throw fail(400, 'invalid_params', `This template has ${expected} slot${expected === 1 ? '' : 's'} ({{1}}…), but ${out.length} value${out.length === 1 ? ' was' : 's were'} given in "params"`);
+  }
+  return out;
+}
+
+/** What the person will read: the template text with its slots filled. */
+export function fillTemplate(body: string | null, name: string, params: string[]): string {
+  return body ? body.replace(/{{\s*(\d+)\s*}}/g, (_, n) => params[Number(n) - 1] ?? '') : `[${name}] ${params.join(' | ')}`;
+}
 
 /** "expires_in" in seconds (30 s – 24 h); null when not given. */
 export function expiresIn(v: unknown): number | null {
@@ -31,7 +65,7 @@ interface KeyRow { id: number; name: string; prefix: string; created_at: Date; l
 @Injectable()
 export class ApiService {
   private hits = new Map<number, number[]>();
-  constructor(private readonly db: Db, private readonly settings: SettingsService, private readonly media: ApiMediaService) {}
+  constructor(private readonly db: Db, private readonly settings: SettingsService, private readonly media: ApiMediaService, private readonly meta?: MetaService) {}
 
   // ---------- keys (managed from Settings → API) ----------
   keys() {
@@ -61,7 +95,8 @@ export class ApiService {
 
   recent() {
     return this.db.query(
-      `select m.id, m.phone, m.status, m.error, m.created_at, m.sent_at, m.client_ref, m.media_id, k.name as key_name, n.label as number_label
+      `select m.id, m.phone, m.status, m.error, m.created_at, m.sent_at, m.client_ref, m.media_id, k.name as key_name,
+              coalesce(n.label, case when m.template is not null then 'Meta Cloud API' end) as number_label, m.template->>'name' as template
        from messages m left join api_keys k on k.id = m.api_key_id left join wa_numbers n on n.id = m.number_id
        where m.api_key_id is not null order by m.id desc limit 50`);
   }
@@ -147,7 +182,8 @@ export class ApiService {
     return n;
   }
 
-  async send(key: KeyRow, b: ImageInput & { phone?: unknown; mobile?: unknown; to?: unknown; message?: unknown; text?: unknown; body?: unknown; caption?: unknown; number?: unknown; from?: unknown; ref?: unknown; client_ref?: unknown; expires_in?: unknown }) {
+  async send(key: KeyRow, b: ImageInput & { phone?: unknown; mobile?: unknown; to?: unknown; message?: unknown; text?: unknown; body?: unknown; caption?: unknown; number?: unknown; from?: unknown; ref?: unknown; client_ref?: unknown; expires_in?: unknown; template?: unknown; language?: unknown; params?: unknown }) {
+    if (b?.template !== undefined && b?.template !== null && String(b.template).trim() !== '') return this.sendTemplate(key, b);
     const rawText = b?.message ?? b?.text ?? b?.body ?? b?.caption;
     const text = typeof rawText === 'string' ? rawText.replace(/\r\n/g, '\n').trim() : '';
     const withImage = ApiMediaService.has(b ?? {});
@@ -197,15 +233,63 @@ export class ApiService {
     return out;
   }
 
+  /**
+   * An approved Meta template through the Meta Cloud API (the school's WhatsApp Business number). Same queue,
+   * ref, expiry, STOP and status handling as a text message; no WAHA number is used.
+   */
+  private async sendTemplate(key: KeyRow, b: Parameters<ApiService['send']>[1]) {
+    if (!this.meta || !(await this.meta.isReady())) {
+      throw new ServiceUnavailableException({ error: 'meta_not_configured', message: 'The Meta Cloud API is not set up in GCM Notified (Settings → Meta Cloud API)' });
+    }
+    if (ApiMediaService.has(b ?? {})) throw fail(400, 'template_with_image', 'Images can\'t be added to a template message — send them as a normal (WAHA) message');
+    const name = String(b.template).trim();
+    const lang = b?.language === undefined || b?.language === null || b?.language === '' ? null : String(b.language).trim();
+    const all = (await this.meta.approved()).filter((t) => t.name === name);
+    const t = lang ? all.find((x) => x.language === lang) : all.find((x) => x.language === 'en') ?? all[0];
+    if (!t) {
+      throw fail(404, 'template_not_approved', `No approved template "${name}"${lang ? ` in "${lang}"` : ''}. GET /api/v1/templates lists the ones you can send.`);
+    }
+    const params = templateParams(b?.params, t.params);
+    const phone = normalizePhone(b?.phone ?? b?.mobile ?? b?.to);
+    if (!phone) throw fail(400, 'invalid_phone', '"phone" (or "mobile") must be a valid mobile number, e.g. 9876543210 or +919876543210');
+    const rawRef = b?.ref ?? b?.client_ref;
+    const ref = rawRef === undefined || rawRef === null || rawRef === '' ? null : String(rawRef).slice(0, 100);
+    const ttl = expiresIn(b?.expires_in);
+    if (ref) {
+      const dup = await this.db.one<{ id: number }>('select id from messages where api_key_id=$1 and client_ref=$2', [key.id, ref]);
+      if (dup) return { ...(await this.status(key, dup.id)), duplicate: true };
+    }
+    if (await this.db.one('select 1 from opt_outs where phone=$1', [phone])) {
+      throw new ConflictException({ error: 'opted_out', message: 'This person replied STOP and does not receive messages' });
+    }
+    const row = await this.db.one<{ id: number }>(
+      `insert into messages(number_id, fixed_number, chat_id, phone, recipient, body, priority, api_key_id, client_ref, template, expires_at)
+       values (null,false,$1,$2,$3,$4,10,$5,$6,$7, case when $8::int is null then null else now() + make_interval(secs => $8::int) end)
+       on conflict do nothing returning id`,
+      [toChatId(phone), phone, `API · ${key.name}`, fillTemplate(t.body, name, params), key.id, ref, JSON.stringify({ name: t.name, language: t.language, params }), ttl]);
+    if (!row) {
+      const dup = await this.db.one<{ id: number }>('select id from messages where api_key_id=$1 and client_ref=$2', [key.id, ref]);
+      return { ...(await this.status(key, dup!.id)), duplicate: true };
+    }
+    return this.status(key, row.id);
+  }
+
+  /** Approved templates this API can send, with how many {{n}} values each needs. */
+  async templates() {
+    if (!this.meta || !(await this.meta.isReady())) return { meta: false, templates: [] };
+    return { meta: true, templates: (await this.meta.approved()).map((t) => ({ name: t.name, language: t.language, category: t.category, params: t.params, body: t.body })) };
+  }
+
   async status(key: KeyRow, id: number) {
     const m = await this.db.one<any>(
-      `select m.id, m.status, m.error, m.phone, m.client_ref, m.created_at, m.expires_at, m.sent_at, m.ack_at, n.id as number_id, n.label, n.phone as number_phone,
+      `select m.id, m.status, m.error, m.phone, m.client_ref, m.created_at, m.expires_at, m.sent_at, m.ack_at, n.id as number_id, n.label, n.phone as number_phone, m.template,
               f.id as image_id, f.filename as image_filename
        from messages m left join wa_numbers n on n.id = m.number_id left join media f on f.id = m.media_id where m.id=$1 and m.api_key_id=$2`, [id, key.id]);
     if (!m) throw fail(404, 'message_not_found', 'No message with this id for this key');
     return {
       id: Number(m.id), status: m.status, error: m.error ?? null, phone: m.phone, ref: m.client_ref ?? null,
-      from: m.number_id ? { id: m.number_id, label: m.label, phone: m.number_phone } : null,
+      engine: m.template ? 'meta' : 'waha', template: m.template ? { name: m.template.name, language: m.template.language } : null,
+      from: m.number_id ? { id: m.number_id, label: m.label, phone: m.number_phone } : m.template ? { id: null, label: 'Meta Cloud API', phone: null } : null,
       image: m.image_id ? { id: m.image_id, filename: m.image_filename } : null,
       created_at: m.created_at, expires_at: m.expires_at ?? null, sent_at: m.sent_at, delivered_at: ['delivered', 'read'].includes(m.status) ? m.ack_at : null,
     };
@@ -214,11 +298,12 @@ export class ApiService {
   // ---------- waiting API messages (Settings → API) ----------
   /** How many API messages are still waiting to go out, per sending number. */
   async queued(keyId?: number) {
-    const rows = await this.db.query<{ number_id: number | null; label: string | null; n: number; oldest: Date }>(
-      `select m.number_id, w.label, count(*)::int as n, min(m.created_at) as oldest
+    const rows = await this.db.query<{ number_id: number | null; label: string | null; meta: boolean; n: number; oldest: Date }>(
+      `select m.number_id, coalesce(w.label, case when m.template is not null then 'Meta Cloud API' end) as label, (m.template is not null) as meta,
+              count(*)::int as n, min(m.created_at) as oldest
        from messages m left join wa_numbers w on w.id = m.number_id
        where m.status = 'queued' and m.api_key_id is not null and ($1::int is null or m.api_key_id = $1)
-       group by m.number_id, w.label order by n desc`, [keyId ?? null]);
+       group by 1, 2, 3 order by n desc`, [keyId ?? null]);
     return { total: rows.reduce((a, r) => a + r.n, 0), oldest: rows.reduce<Date | null>((a, r) => (!a || r.oldest < a ? r.oldest : a), null), byNumber: rows };
   }
 
@@ -226,11 +311,12 @@ export class ApiService {
    * Drops every API message still waiting (optionally only one number's), so nothing piles up into a burst.
    * With `key` (the public API) only that key's own messages are touched — one system can't wipe another's.
    */
-  async clearQueued(numberId?: number, key?: KeyRow) {
+  async clearQueued(numberId?: number, key?: KeyRow, onlyMeta = false) {
     const rows = await this.db.query<{ id: number }>(
       `update messages set status = 'skipped', error = $3
        where status = 'queued' and api_key_id is not null and ($1::int is null or number_id = $1) and ($2::int is null or api_key_id = $2)
-       returning id`, [numberId ?? null, key?.id ?? null, key ? `Cleared through the API by "${key.name}"` : 'Cleared from the queue by an admin']);
+         and (not $4::boolean or template is not null)
+       returning id`, [numberId ?? null, key?.id ?? null, key ? `Cleared through the API by "${key.name}"` : 'Cleared from the queue by an admin', onlyMeta]);
     if (rows.length) {
       await this.db.event('api', `${rows.length} waiting API message${rows.length === 1 ? '' : 's'} cleared ${key ? `through the API by "${key.name}"` : 'by an admin'}`, 'warn');
     }
@@ -358,7 +444,7 @@ export class PublicApiController {
   ) {
     const k = await this.api.authenticate(auth, x, token || apiKey);
     const q = await this.api.queued(k.id);
-    return { waiting: q.total, oldest: q.oldest, by_number: q.byNumber.map((r) => ({ number_id: r.number_id, label: r.label, waiting: r.n, oldest: r.oldest })) };
+    return { waiting: q.total, oldest: q.oldest, by_number: q.byNumber.map((r) => ({ number_id: r.number_id, label: r.label, engine: r.meta ? 'meta' : 'waha', waiting: r.n, oldest: r.oldest })) };
   }
 
   /** Clears this key's waiting messages (optionally only those for one sending number). They are never sent. */
@@ -375,8 +461,22 @@ export class PublicApiController {
   ) {
     const k = await this.api.authenticate(auth, x, token || apiKey);
     const sel = { ...(req.query as Record<string, any>), ...(b ?? {}) }.number;
+    if (String(sel ?? '').trim().toLowerCase() === 'meta') return this.api.clearQueued(undefined, k, true);   // only Meta Cloud API messages
     const numberId = sel === undefined || sel === null || String(sel).trim() === '' ? undefined : (await this.api.pickNumberAny(sel)).id;
     return this.api.clearQueued(numberId, k);
+  }
+
+  /** Approved Meta templates this key can send with "template" + "params". */
+  @Public()
+  @Get('templates')
+  async templates(
+    @Headers('authorization') auth: string | undefined,
+    @Headers('x-api-key') x: string | undefined,
+    @Query('token') token: string | undefined,
+    @Query('api_key') apiKey: string | undefined,
+  ) {
+    await this.api.authenticate(auth, x, token || apiKey);
+    return this.api.templates();
   }
 
   @Public()
@@ -402,7 +502,8 @@ export class ApiKeysController {
   @Get('recent') recent() { return this.api.recent(); }
   @Get('numbers') numbers() { return this.api.activeNumbers(); }
   @Get('queued') queued() { return this.api.queued(); }
-  @Post('clear-queue') @HttpCode(200) clear(@Body('number_id') numberId?: number) {
+  @Post('clear-queue') @HttpCode(200) clear(@Body('number_id') numberId?: number, @Body('meta') meta?: boolean) {
+    if (meta === true) return this.api.clearQueued(undefined, undefined, true);
     return this.api.clearQueued(numberId === undefined || numberId === null || String(numberId) === '' ? undefined : Number(numberId));
   }
 }
