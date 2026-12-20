@@ -22,7 +22,7 @@ const RANK: Record<string, number> = { sent: 2, delivered: 3, read: 4 };
 
 interface Conv {
   id: number; channel: 'waha' | 'meta'; number_id: number | null; phone: string; chat_id: string; name: string | null;
-  status: 'open' | 'closed'; tag: 'useful' | 'not_useful' | null; unread: number; last_in_at: Date | null; auto_replied_at: Date | null;
+  meta_phone_id: string | null; status: 'open' | 'closed'; tag: 'useful' | 'not_useful' | null; unread: number; last_in_at: Date | null; auto_replied_at: Date | null;
 }
 
 export interface CleanupRow { id: number; status: string; tag: string | null; bytes: number; last_at: Date | null }
@@ -63,7 +63,7 @@ export class InboxService implements OnModuleInit {
 
   async onModuleInit() {
     this.meta.inbox = {
-      incoming: (msg, contacts) => this.receive('meta', null, String(msg?.from ?? '').replace(/\D/g, ''), String(msg?.from ?? ''), fromMeta(msg, contacts)),
+      incoming: (msg, contacts, to) => this.receive('meta', null, String(msg?.from ?? '').replace(/\D/g, ''), String(msg?.from ?? ''), fromMeta(msg, contacts), to),
       status: (id, status, error) => this.ack(id, status, error),
     };
   }
@@ -82,19 +82,19 @@ export class InboxService implements OnModuleInit {
     await this.receive('waha', n.id, phone, from, fromWaha(p));
   }
 
-  async receive(channel: 'waha' | 'meta', numberId: number | null, phone: string, chatId: string, m: Incoming) {
+  async receive(channel: 'waha' | 'meta', numberId: number | null, phone: string, chatId: string, m: Incoming, metaPhoneId: string | null = null) {
     if (!phone || phone.length < 8) return;
     if (m.waId && (await this.db.one(`select 1 from chat_messages where wa_id=$1 and direction='in'`, [m.waId]))) return;   // webhook retry
     const replyBody = m.replyTo ? await this.bodyOf(m.replyTo) : null;
     const mediaId = m.media ? await this.saveIncomingMedia(channel, m).catch((e) => { this.log.warn(`Media not saved: ${(e as Error).message}`); return null; }) : null;
     const conv = (await this.db.one<Conv>(
-      `insert into conversations(channel, number_id, phone, chat_id, name, last_at, last_in_at, last_preview, last_direction, unread, status)
-       values ($1,$2,$3,$4,$5,now(),now(),$6,'in',1,'open')
-       on conflict (channel, coalesce(number_id, 0), phone) do update set
+      `insert into conversations(channel, number_id, phone, chat_id, name, last_at, last_in_at, last_preview, last_direction, unread, status, meta_phone_id)
+       values ($1,$2,$3,$4,$5,now(),now(),$6,'in',1,'open',$7)
+       on conflict (channel, coalesce(number_id, 0), coalesce(meta_phone_id, ''), phone) do update set
          chat_id=excluded.chat_id, name=coalesce(excluded.name, conversations.name), last_at=now(), last_in_at=now(),
          last_preview=excluded.last_preview, last_direction='in', unread=conversations.unread + 1, status='open'
        returning *`,
-      [channel, numberId, phone, chatId, m.name, preview(m.kind, m.body)]))!;
+      [channel, numberId, phone, chatId, m.name, preview(m.kind, m.body), metaPhoneId]))!;
     const ins = await this.db.one<{ id: number }>(
       `insert into chat_messages(conversation_id, direction, kind, body, media_id, wa_id, reply_to_wa_id, reply_to_body)
        values ($1,'in',$2,$3,$4,$5,$6,$7) on conflict do nothing returning id`,
@@ -168,10 +168,10 @@ export class InboxService implements OnModuleInit {
       if (c.channel === 'meta') {
         if (!metaWindowOpen(c.last_in_at)) throw new BadRequestException('More than 24 hours since they last wrote — Meta only allows an approved template now');
         if (media) {
-          const fid = await this.meta.upload({ data: readFileSync(join(mediaDir(), media.path)), mimetype: media.mimetype, filename: media.filename });
+          const fid = await this.meta.upload({ data: readFileSync(join(mediaDir(), media.path)), mimetype: media.mimetype, filename: media.filename }, c.meta_phone_id);
           const t = kind === 'image' || kind === 'video' ? kind : kind === 'audio' ? 'audio' : 'document';
-          waId = await this.meta.sendNow(c.phone, { type: t, [t]: { id: fid, ...(t !== 'audio' && text ? { caption: text } : {}), ...(t === 'document' ? { filename: media.filename } : {}) } });
-        } else waId = await this.meta.sendNow(c.phone, { type: 'text', text: { body: text, preview_url: false } });
+          waId = await this.meta.sendNow(c.phone, { type: t, [t]: { id: fid, ...(t !== 'audio' && text ? { caption: text } : {}), ...(t === 'document' ? { filename: media.filename } : {}) } }, c.meta_phone_id);
+        } else waId = await this.meta.sendNow(c.phone, { type: 'text', text: { body: text, preview_url: false } }, c.meta_phone_id);
       } else {
         const n = await this.db.one<{ session: string; status: string; label: string }>('select session, status, label from wa_numbers where id=$1', [c.number_id]);
         if (!n) throw new BadRequestException('The number this parent wrote to has been removed');
@@ -214,7 +214,7 @@ export class InboxService implements OnModuleInit {
     try { params = templateParams(b.params, t.params); } catch (e: any) { throw new BadRequestException(e.getResponse?.().message ?? e.message); }
     const waId = await this.meta.sendNow(c.phone, {
       type: 'template', template: { name: t.name, language: { code: t.language }, components: params.length ? [{ type: 'body', parameters: params.map((text) => ({ type: 'text', text })) }] : [] },
-    });
+    }, c.meta_phone_id);
     return this.store(c, { kind: 'template', body: fillTemplate(t.body, t.name, params), mediaId: null, waId, status: 'sent', error: null, by: 'admin' });
   }
 
@@ -244,11 +244,12 @@ export class InboxService implements OnModuleInit {
     const search = String(q.search ?? '').trim();
     const digits = search.replace(/\D/g, '');
     return this.db.query(
-      `select c.id, c.channel, c.number_id, n.label as number_label, c.phone, c.name, c.status, c.tag, c.unread, c.last_at, c.last_in_at,
+      `select c.id, c.channel, c.number_id, coalesce(n.label, mn.display_phone) as number_label, c.phone, c.name, c.status, c.tag, c.unread, c.last_at, c.last_in_at,
               c.last_preview, c.last_direction,
               (select string_agg(distinct s.student_name || coalesce(' (' || s.section || ')', ''), ', ')
                  from students s where s.active and c.phone in (s.father_phone, s.mother_phone, s.student_phone)) as students
        from conversations c left join wa_numbers n on n.id = c.number_id
+            left join meta_numbers mn on mn.phone_number_id = coalesce(c.meta_phone_id, (select phone_number_id from meta_config where id=1))
        where ($1 = 'all' or ($1 = 'unread' and c.unread > 0) or c.status = $1)
          and ($2 = '' or c.name ilike '%' || $2 || '%' or ($3 <> '' and c.phone like '%' || $3 || '%')
               or exists (select 1 from students s where c.phone in (s.father_phone, s.mother_phone, s.student_phone) and s.student_name ilike '%' || $2 || '%'))
@@ -262,7 +263,10 @@ export class InboxService implements OnModuleInit {
     const c = await this.conv(id);
     await this.db.query('update conversations set unread=0 where id=$1', [id]);
     const [number, students, chat, sent, opted] = await Promise.all([
-      c.number_id ? this.db.one<{ label: string; phone: string; status: string }>('select label, phone, status from wa_numbers where id=$1', [c.number_id]) : null,
+      c.number_id ? this.db.one<{ label: string; phone: string; status: string }>('select label, phone, status from wa_numbers where id=$1', [c.number_id])
+        : this.db.one<{ label: string; phone: string; status: string }>(
+          `select coalesce(verified_name, display_phone, phone_number_id) as label, coalesce(display_phone, '') as phone, 'WORKING' as status
+           from meta_numbers where phone_number_id = coalesce($1, (select phone_number_id from meta_config where id=1))`, [c.meta_phone_id]),
       this.db.query<{ id: number; student_name: string; program: string | null; section: string | null; relation: string }>(
         `select id, student_name, program, section, case when father_phone=$1 then 'Father' when mother_phone=$1 then 'Mother' else 'Student' end as relation
          from students where active and $1 in (father_phone, mother_phone, student_phone) order by student_name`, [c.phone]),

@@ -19,8 +19,13 @@ export interface MetaTemplateRef { name: string; language: string; use: Use }
 interface Queued { id: number; phone: string | null; chat_id: string; body: string; campaign_id: number | null; ignore_opt_out: boolean; template: { name: string; language: string; params: string[] } }
 
 /** Lets the Inbox hear about incoming messages and receipts without a circular dependency. */
+export interface MetaNumber {
+  phone_number_id: string; display_phone: string | null; verified_name: string | null; quality: string | null;
+  status: string | null; name_status: string | null; test_number: boolean; seen_in_account: boolean;
+}
+
 export interface MetaInboxHooks {
-  incoming(msg: any, contacts: any[]): Promise<void>;
+  incoming(msg: any, contacts: any[], phoneNumberId: string | null): Promise<void>;
   status(id: string, status: string, error: string | null): Promise<void>;
 }
 
@@ -89,8 +94,53 @@ export class MetaService implements OnModuleDestroy {
       phoneNumberId: c.phone_number_id, wabaId: c.waba_id, apiVersion: c.api_version, perSecond: c.per_second,
       hasToken: !!c.access_token, tokenEnds: c.access_token ? c.access_token.slice(-4) : '', hasAppSecret: !!c.app_secret,
       verifyToken: c.verify_token, webhookUrl: `${config.publicUrl}/api/webhooks/meta`, ready: this.ready(c),
-      engines: s.engines, sendingEnabled: config.sendingEnabled,
+      engines: s.engines, sendingEnabled: config.sendingEnabled, numbers: await this.numbers(),
     };
+  }
+
+  // ---------- numbers ----------
+  async numbers(): Promise<(MetaNumber & { sends: boolean })[]> {
+    const c = await this.cfg();
+    const rows = await this.db.query<MetaNumber>('select * from meta_numbers order by seen_in_account desc, test_number, display_phone');
+    return rows.map((n) => ({ ...n, sends: n.phone_number_id === c.phone_number_id }));
+  }
+
+  /** Reads every number in the WhatsApp Business Account. If none sends yet, the first real (non-test) one does. */
+  async refreshNumbers() {
+    const c = await this.cfg();
+    if (!c.waba_id || !c.access_token) throw new BadRequestException('Fill in the WhatsApp Business Account ID and access token first');
+    let list: any[];
+    try {
+      list = (await this.graph<{ data: any[] }>(c, `${c.waba_id}/phone_numbers?fields=id,display_phone_number,verified_name,quality_rating,status,name_status,code_verification_status&limit=100`)).data ?? [];
+    } catch (e) {
+      throw new BadRequestException(`Meta said: ${(e as Error).message}`);
+    }
+    await this.db.query('update meta_numbers set seen_in_account=false');
+    for (const n of list) {
+      // Meta's free test number is a US +1 555 number
+      const test = /^\+?1[\s-]?555/.test(String(n.display_phone_number ?? ''));
+      await this.db.query(
+        `insert into meta_numbers(phone_number_id, display_phone, verified_name, quality, status, name_status, test_number, seen_in_account, checked_at)
+         values ($1,$2,$3,$4,$5,$6,$7,true,now())
+         on conflict (phone_number_id) do update set display_phone=excluded.display_phone, verified_name=excluded.verified_name, quality=excluded.quality,
+           status=excluded.status, name_status=excluded.name_status, test_number=excluded.test_number, seen_in_account=true, checked_at=now()`,
+        [String(n.id), n.display_phone_number ?? null, n.verified_name ?? null, n.quality_rating ?? null, n.status ?? null, n.name_status ?? null, test]);
+    }
+    const ids = list.map((n) => String(n.id));
+    if (!ids.includes(c.phone_number_id)) {
+      const pick = list.find((n) => !/^\+?1[\s-]?555/.test(String(n.display_phone_number ?? ''))) ?? list[0];
+      if (pick) await this.db.query('update meta_config set phone_number_id=$1 where id=1', [String(pick.id)]);
+    }
+    return this.numbers();
+  }
+
+  /** The number notifications (template messages) go out from. Replies always go from the number the parent wrote to. */
+  async setSender(phoneNumberId: string) {
+    const n = await this.db.one('select 1 from meta_numbers where phone_number_id=$1 and seen_in_account', [String(phoneNumberId ?? '')]);
+    if (!n) throw new BadRequestException('That number is not in this WhatsApp account — click "Find numbers" first');
+    await this.db.query('update meta_config set phone_number_id=$1, updated_at=now() where id=1', [phoneNumberId]);
+    await this.db.event('settings', `Meta: notifications now go from number ${phoneNumberId}`);
+    return this.numbers();
   }
 
   async saveConfig(b: { phoneNumberId?: string; wabaId?: string; accessToken?: string; appSecret?: string; apiVersion?: string; perSecond?: number }) {
@@ -107,6 +157,9 @@ export class MetaService implements OnModuleDestroy {
       [id(b.phoneNumberId, c.phone_number_id), id(b.wabaId, c.waba_id), token, secret, ver, perSecond]);
     this.heldUntil = 0; this.alerted = false;
     await this.db.event('settings', 'Meta Cloud API settings changed');
+    const now = await this.cfg();
+    if (now.waba_id && now.access_token) await this.refreshNumbers().catch((e) => this.log.warn(`Numbers not read: ${(e as Error).message}`));
+    else if (now.phone_number_id) await this.db.query('insert into meta_numbers(phone_number_id) values ($1) on conflict do nothing', [now.phone_number_id]);
     return this.publicConfig();
   }
 
@@ -116,7 +169,8 @@ export class MetaService implements OnModuleDestroy {
     if (!this.ready(c)) throw new BadRequestException('Fill in the phone number ID, WhatsApp Business Account ID and access token first');
     try {
       const n = await this.graph(c, `${c.phone_number_id}?fields=display_phone_number,verified_name,quality_rating,messaging_limit_tier,code_verification_status`);
-      return { ok: true, number: n.display_phone_number, name: n.verified_name, quality: n.quality_rating, limit: n.messaging_limit_tier ?? null };
+      const numbers = await this.refreshNumbers().catch(() => []);
+      return { ok: true, number: n.display_phone_number, name: n.verified_name, quality: n.quality_rating, limit: n.messaging_limit_tier ?? null, numbers: numbers.length };
     } catch (e) {
       throw new BadRequestException(`Meta said: ${(e as Error).message}`);
     }
@@ -330,12 +384,13 @@ export class MetaService implements OnModuleDestroy {
 
   // ---------- direct sends (Inbox replies; not queued) ----------
   /** Sends one message right away and returns its wamid. `body` is the Graph API message body without messaging_product / to. */
-  async sendNow(phone: string, body: Record<string, unknown>): Promise<string> {
+  async sendNow(phone: string, body: Record<string, unknown>, from?: string | null): Promise<string> {
     const c = await this.cfg();
+    const fromId = from || c.phone_number_id;
     if (!this.ready(c)) throw new BadRequestException('The Meta Cloud API is not set up (Settings → Meta Cloud API)');
     if (!config.sendingEnabled) { this.log.log(`[dry-run] Meta reply → ${maskPhone(phone)}`); return `dry-run-meta-${Date.now()}`; }
     try {
-      const r = await this.graph<{ messages?: { id: string }[] }>(c, `${c.phone_number_id}/messages`, {
+      const r = await this.graph<{ messages?: { id: string }[] }>(c, `${fromId}/messages`, {
         method: 'POST', body: { messaging_product: 'whatsapp', recipient_type: 'individual', to: metaTo(phone, ''), ...body },
       });
       return r.messages?.[0]?.id ?? '';
@@ -347,14 +402,14 @@ export class MetaService implements OnModuleDestroy {
   }
 
   /** Uploads a file to Meta for sending; returns its media id. */
-  async upload(file: { data: Buffer; mimetype: string; filename: string }): Promise<string> {
+  async upload(file: { data: Buffer; mimetype: string; filename: string }, from?: string | null): Promise<string> {
     const c = await this.cfg();
     if (!config.sendingEnabled) return 'dry-run-media';
     const form = new FormData();
     form.append('messaging_product', 'whatsapp');
     form.append('type', file.mimetype);
     form.append('file', new Blob([new Uint8Array(file.data)], { type: file.mimetype }), file.filename);
-    const res = await fetch(`https://graph.facebook.com/${c.api_version}/${c.phone_number_id}/media`, {
+    const res = await fetch(`https://graph.facebook.com/${c.api_version}/${from || c.phone_number_id}/media`, {
       method: 'POST', headers: { Authorization: `Bearer ${c.access_token}` }, body: form, signal: AbortSignal.timeout(60_000),
     });
     const j = await res.json().catch(() => ({})) as any;
@@ -393,10 +448,16 @@ export class MetaService implements OnModuleDestroy {
           continue;
         }
         if (ch.field !== 'messages') continue;
+        const to = v.metadata?.phone_number_id ? String(v.metadata.phone_number_id) : null;
+        if (to) {
+          await this.db.query(`insert into meta_numbers(phone_number_id, display_phone) values ($1,$2)
+                               on conflict (phone_number_id) do update set display_phone=coalesce(meta_numbers.display_phone, excluded.display_phone)`,
+            [to, v.metadata.display_phone_number ? `+${String(v.metadata.display_phone_number).replace(/^\+/, '')}` : null]).catch(() => undefined);
+        }
         for (const st of v.statuses ?? []) await this.onStatus(st);
         for (const msg of v.messages ?? []) {
           await this.onIncoming(msg);
-          if (this.inbox) await this.inbox.incoming(msg, v.contacts ?? []).catch((e) => this.log.error(`Inbox: ${(e as Error).message}`));
+          if (this.inbox) await this.inbox.incoming(msg, v.contacts ?? [], to).catch((e) => this.log.error(`Inbox: ${(e as Error).message}`));
         }
       }
     }
@@ -444,6 +505,8 @@ export class MetaController {
   @Get('templates') templates() { return this.meta.templates(); }
   @Post('templates/sync') sync() { return this.meta.sync(); }
   @Post('templates/:name/submit') submit(@Param('name') name: string) { return this.meta.submit(name); }
+  @Post('numbers/refresh') refreshNumbers() { return this.meta.refreshNumbers(); }
+  @Put('numbers/sender') sender(@Body() b: { phoneNumberId: string }) { return this.meta.setSender(b?.phoneNumberId); }
   @Put('engine') engine(@Body() b: { use: string; engine: string }) { return this.meta.setEngine(b?.use, b?.engine); }
 }
 

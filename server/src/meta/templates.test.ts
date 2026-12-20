@@ -37,3 +37,13 @@ test('a marks statement fills the template from the same variables as the WAHA m
   assert.ok(text.endsWith('GCM Convent School'));
   assert.ok(!text.includes('{{'));
 });
+
+test('every template is UTILITY, uses each {{n}} once and in order, and has an example per slot', () => {
+  for (const def of Object.values(TEMPLATES)) {
+    assert.equal(def.category, 'UTILITY', def.name);
+    const slots = [...def.body.matchAll(/{{(\d+)}}/g)].map((m) => Number(m[1]));
+    assert.deepEqual(slots, def.params.map((_, i) => i + 1), def.name);
+    assert.ok(!/^{{|}}$/.test(def.body.trim()), `${def.name}: Meta refuses a body that starts or ends with a slot`);
+    assert.equal(createPayload(def).components[0].example!.body_text[0].length, def.params.length, def.name);
+  }
+});

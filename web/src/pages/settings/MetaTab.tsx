@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api, fmtDate } from '../../api';
 import { Badge, Card, Field, useToast } from '../../components/ui';
-import { EnginesCard, loadMeta, MetaConfig, MetaTemplate, setMetaCache, STATUS_TONE, statusText, useMeta } from '../../components/engine';
+import { EnginesCard, loadMeta, MetaConfig, MetaNumber, MetaTemplate, setMetaCache, STATUS_TONE, statusText, useMeta } from '../../components/engine';
 
 /** Settings → Meta Cloud API: credentials, webhook, the templates to get approved, and which notification uses which engine. */
 export function MetaTab() {
@@ -31,10 +31,15 @@ export function MetaTab() {
   const test = () => act('test', async () => { const r = await api.post('/meta/test'); setTested(r); return r; }, (r: any) => `Connected: ${r.number} (${r.name})`);
   const sync = () => act('sync', async () => { const templates = await api.post<MetaTemplate[]>('/meta/templates/sync'); setMetaCache({ templates }); return templates; }, () => 'Template status updated from Meta');
   const submit = (t: MetaTemplate) => {
+    if (t.note && /MARKETING/.test(t.note) && t.category === 'UTILITY' && !confirm(`${t.note}\n\nSubmit "${t.name}" anyway?`)) return;
     if (t.category === 'MARKETING' && !confirm(`"${t.name}" is a greeting, so Meta files it under MARKETING (costlier, and parents can turn marketing off). Submit anyway?`)) return;
     act(`submit-${t.name}`, async () => { const templates = await api.post<MetaTemplate[]>(`/meta/templates/${t.name}/submit`); setMetaCache({ templates }); return templates; },
       () => `"${t.name}" sent to Meta for approval — usually reviewed within minutes to a day`);
   };
+  const setNumbers = (numbers: MetaNumber[]) => setMetaCache({ config: { ...c, numbers, phoneNumberId: numbers.find((n) => n.sends)?.phone_number_id ?? c.phoneNumberId } });
+  const findNumbers = () => act('numbers', async () => { const n = await api.post<MetaNumber[]>('/meta/numbers/refresh'); setNumbers(n); return n; }, (n) => `${n.length} number${n.length === 1 ? '' : 's'} in this WhatsApp account`);
+  const makeSender = (n: MetaNumber) => act(`sender-${n.phone_number_id}`, async () => { const r = await api.put<MetaNumber[]>('/meta/numbers/sender', { phoneNumberId: n.phone_number_id }); setNumbers(r); return r; },
+    () => `Notifications now go from ${n.display_phone ?? n.phone_number_id}`);
   const copy = (text: string, what: string) => navigator.clipboard.writeText(text).then(() => toast(`${what} copied`));
   const set = (k: keyof typeof form, v: string | number) => setForm({ ...form, [k]: v });
 
@@ -48,7 +53,7 @@ export function MetaTab() {
           <b> System User</b> token with <code>whatsapp_business_messaging</code> and <code>whatsapp_business_management</code> — temporary tokens expire in 24 hours.
         </p>
         <div className="grid gap-4 md:grid-cols-2">
-          <Field label="Phone number ID" hint="Not the phone number itself — the long ID next to it"><input className="input font-mono" value={form.phoneNumberId} onChange={(e) => set('phoneNumberId', e.target.value)} placeholder="1234567890123456" /></Field>
+          <Field label="Phone number ID" hint="Not the phone number itself — the long ID next to it. With several numbers, pick the sender below instead."><input className="input font-mono" value={form.phoneNumberId} onChange={(e) => set('phoneNumberId', e.target.value)} placeholder="1234567890123456" /></Field>
           <Field label="WhatsApp Business Account ID"><input className="input font-mono" value={form.wabaId} onChange={(e) => set('wabaId', e.target.value)} placeholder="1234567890123456" /></Field>
           <Field label="Access token" hint={c.hasToken ? `Saved (ends in …${c.tokenEnds}). Leave empty to keep it.` : 'Stored on the server only; never shown again.'}>
             <input className="input font-mono" type="password" autoComplete="off" value={form.accessToken} onChange={(e) => set('accessToken', e.target.value)} placeholder={c.hasToken ? '••••••••  (saved)' : 'EAAG…'} />
@@ -67,6 +72,32 @@ export function MetaTab() {
           {tested && <span className="text-sm text-slate-600">✓ {tested.number} · {tested.name} · quality {tested.quality?.toLowerCase() ?? '?'}{tested.limit ? ` · ${tested.limit.replace('TIER_', '')} people/day` : ''}</span>}
           {!c.sendingEnabled && <Badge tone="amber">dry-run: nothing is really sent</Badge>}
         </div>
+      </Card>
+
+      <Card title="Numbers in this WhatsApp account" actions={<button className="btn-secondary" disabled={!!busy || !c.hasToken || !c.wabaId} onClick={findNumbers}>{busy === 'numbers' ? 'Looking…' : '↻ Find numbers'}</button>}>
+        <p className="mb-3 text-sm text-slate-600">
+          Every number here receives parents' replies into the <b>Inbox</b>, and a reply always goes back from the number the parent wrote to.
+          Notifications (marks, fees, birthdays) go from the number marked <b>Sends notifications</b>.
+        </p>
+        {!c.numbers?.length ? <p className="text-sm text-slate-500">{c.hasToken && c.wabaId ? 'Click "Find numbers" to list them.' : 'Save the account ID and access token first.'}</p> : (
+          <div className="divide-y divide-slate-100 rounded-lg border border-slate-200">
+            {c.numbers.map((n) => (
+              <div key={n.phone_number_id} className={`flex flex-wrap items-center gap-3 px-3 py-2.5 ${n.seen_in_account ? '' : 'opacity-50'}`}>
+                <div className="min-w-0 flex-1">
+                  <div className="text-sm font-medium text-slate-900">{n.display_phone ?? 'Unknown number'} {n.verified_name && <span className="font-normal text-slate-500">· {n.verified_name}</span>}</div>
+                  <div className="font-mono text-[11px] text-slate-400">ID {n.phone_number_id}</div>
+                  {n.test_number && <div className="text-xs text-amber-700">Meta test number — can only message the up to 5 numbers verified under API Setup → To. Replies to it still reach the Inbox.</div>}
+                  {!n.seen_in_account && <div className="text-xs text-red-600">No longer in this WhatsApp account</div>}
+                  {n.name_status && !['APPROVED', 'AVAILABLE_WITHOUT_REVIEW', 'NONE'].includes(n.name_status) && <div className="text-xs text-amber-700">Display name: {n.name_status.toLowerCase().replace(/_/g, ' ')}</div>}
+                </div>
+                {n.quality && <Badge tone={n.quality === 'GREEN' ? 'green' : n.quality === 'YELLOW' ? 'amber' : n.quality === 'RED' ? 'red' : 'slate'}>quality {n.quality.toLowerCase()}</Badge>}
+                {n.status && <Badge tone={n.status === 'CONNECTED' ? 'green' : 'slate'}>{n.status.toLowerCase()}</Badge>}
+                {n.sends ? <Badge tone="green">✓ Sends notifications</Badge>
+                  : <button className="btn-secondary px-3 py-1 text-xs" disabled={!!busy || !n.seen_in_account} onClick={() => makeSender(n)}>Send notifications from this</button>}
+              </div>
+            ))}
+          </div>
+        )}
       </Card>
 
       <Card title="Webhook (delivery ticks, STOP replies, template reviews)">

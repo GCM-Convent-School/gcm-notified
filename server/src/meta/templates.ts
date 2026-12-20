@@ -61,12 +61,22 @@ export const TEMPLATES: Record<string, TemplateDef> = {
       { expr: '{{due_date}}', example: '10 Dec 2026', fallback: 'as per the fee schedule' },
     ],
   },
+  // Meta files greetings under MARKETING. Worded as a factual note from the child's school record (no offer,
+  // no promotion) it has the best chance as UTILITY; if Meta still re-classifies it, the status shows here.
   gcm_birthday_wish: {
-    name: 'gcm_birthday_wish', language: 'en', category: 'MARKETING',
-    body: 'Dear Parent,\n\nThe GCM Convent School family wishes {{1}} a very happy birthday! 🎂 May this year bring joy, good health and a long, happy life.\n\nWith warm wishes',
+    name: 'gcm_birthday_wish', language: 'en', category: 'UTILITY',
+    body: 'Dear Parent,\n\nAs per the school record, today is the birthday of {{1}} ({{2}}). The class teacher and the school send their best wishes for good health and a long, happy life.\n\nThis is an automated message from the school office.',
     footer: 'GCM Convent School',
-    params: [{ expr: '{{student_name}}', example: 'Aarav Sharma' }],
-    note: 'Greetings are not a transaction, so Meta treats this as MARKETING (costlier, and parents can mute marketing). Keep birthdays on WAHA unless you need Meta.',
+    params: [{ expr: '{{student_name}}', example: 'Aarav Sharma' }, { expr: '{{#if section}}{{section}}{{else}}{{class}}{{/if}}', example: '5TH A', fallback: 'class' }],
+    note: 'Submitted as UTILITY with factual wording. Meta often counts any birthday greeting as MARKETING — if it is rejected or re-classified, keep birthdays on WAHA.',
+  },
+  // Inbox: after 24 hours only a template can reach a parent. This one answers what they asked.
+  gcm_reply_followup: {
+    name: 'gcm_reply_followup', language: 'en', category: 'UTILITY',
+    body: 'Dear Parent,\n\nThis is the school office replying to your recent WhatsApp message.\n\n{{1}}\n\nYou can reply to this message if you have any further question.',
+    footer: 'GCM Convent School',
+    params: [{ expr: '{{reply}}', example: 'The fee receipt for Term 2 is ready. Please collect it from the accounts office between 9 am and 1 pm.', max: 900 }],
+    note: 'For the Inbox: answering a parent more than 24 hours after they wrote.',
   },
 };
 

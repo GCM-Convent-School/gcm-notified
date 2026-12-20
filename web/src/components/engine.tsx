@@ -15,6 +15,11 @@ export const TEMPLATE_FOR: Record<Use, string> = {
 export interface MetaConfig {
   phoneNumberId: string; wabaId: string; apiVersion: string; perSecond: number; hasToken: boolean; tokenEnds: string; hasAppSecret: boolean;
   verifyToken: string; webhookUrl: string; ready: boolean; engines: Record<Use, Engine>; sendingEnabled: boolean;
+  numbers: MetaNumber[];
+}
+export interface MetaNumber {
+  phone_number_id: string; display_phone: string | null; verified_name: string | null; quality: string | null; status: string | null;
+  name_status: string | null; test_number: boolean; seen_in_account: boolean; sends: boolean;
 }
 export interface MetaTemplate {
   name: string; language: string; category: 'UTILITY' | 'MARKETING'; body: string; footer: string; note: string;

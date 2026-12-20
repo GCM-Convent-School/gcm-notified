@@ -78,7 +78,7 @@ export default function Inbox() {
                 {c.tag && <Badge tone={TAGS[c.tag][1]}>{TAGS[c.tag][0]}</Badge>}
                 {c.unread > 0 && <span className="rounded-full bg-green-600 px-1.5 text-[11px] font-semibold text-white">{c.unread}</span>}
               </div>
-              <div className="mt-0.5 text-[11px] text-slate-400">{c.students && (c.name ?? '')} {c.channel === 'meta' ? '☁️ Meta' : `📱 ${c.number_label ?? ''}`}{c.status === 'closed' && ' · closed'}</div>
+              <div className="mt-0.5 text-[11px] text-slate-400">{c.students && (c.name ?? '')} {c.channel === 'meta' ? `☁️ ${c.number_label ?? 'Meta'}` : `📱 ${c.number_label ?? ''}`}{c.status === 'closed' && ' · closed'}</div>
             </button>
           ))}
         </div>
@@ -136,7 +136,7 @@ function ThreadView({ id, onBack, onChange }: { id: number; onBack: () => void; 
             {t.data.students.length ? t.data.students.map((s) => `${s.relation} of ${s.student_name}${s.section ? ` (${s.section})` : ''}`).join(' · ') : c.name ?? 'Unknown contact'}
           </div>
           <div className="text-xs text-slate-500">
-            <Phone value={c.phone} />{c.name && t.data.students.length > 0 && ` · ${c.name}`} · {c.channel === 'meta' ? '☁️ Meta Cloud API' : `📱 wrote to ${c.number?.label ?? 'a removed number'}`}
+            <Phone value={c.phone} />{c.name && t.data.students.length > 0 && ` · ${c.name}`} · {c.channel === 'meta' ? `☁️ wrote to ${c.number?.phone || c.number?.label || 'the Meta number'}` : `📱 wrote to ${c.number?.label ?? 'a removed number'}`}
             {c.optedOutAt && <span className="text-amber-700"> · replied STOP {fmtDate(c.optedOutAt)}</span>}
           </div>
         </div>
@@ -178,7 +178,7 @@ function ThreadView({ id, onBack, onChange }: { id: number; onBack: () => void; 
                     onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey && (text.trim() || file)) { e.preventDefault(); send(); } }} />
                   <button className="btn-primary" disabled={busy || (!text.trim() && !file)} onClick={send}>{busy ? '…' : 'Send'}</button>
                 </div>
-                <p className="px-1 text-[11px] text-slate-400">Enter sends · Shift+Enter for a new line · goes from {c.channel === 'meta' ? 'the Meta number' : `"${c.number?.label}"`}</p>
+                <p className="px-1 text-[11px] text-slate-400">Enter sends · Shift+Enter for a new line · goes from {c.channel === 'meta' ? (c.number?.phone || 'the Meta number') : `"${c.number?.label}"`}</p>
               </div>
             )}
       </footer>
