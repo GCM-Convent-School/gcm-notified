@@ -1,14 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { api, fmtDate } from '../api';
-import { Badge, Card, Empty, Field, PageHeader, statusLabel, statusTone, useLoad, useToast } from '../components/ui';
+import { Badge, Card, Empty, ErrorNote, Field, PageHeader, Stat, statusLabel, statusTone, useLoad, useToast } from '../components/ui';
 import { Phone, RevealAll, WaMark } from '../components/phone';
 import { SCHOOL_LABEL } from '../components/rules';
 import { ListPicker } from './CampaignEditor';
 import type { GroupNode } from './Contacts';
 import { DailyMarksReport, MarksPick, MarksPicker, WeeklyMarksReport } from './MarksReport';
 import { BatchSchedules } from './BatchSchedules';
-import { EnginesCard, EngineSwitch, useMeta } from '../components/engine';
+import { EnginesCard, EngineSwitch, MetaTemplate, setMetaCache, STATUS_TONE, statusText, useMeta, type Use } from '../components/engine';
 import { FeesReminders } from './FeesReport';
 import { BirthdayManual, BirthdayWishes } from './Birthdays';
 
@@ -43,57 +43,74 @@ const STATUS: Record<Row['status'], [string, string]> = {
 };
 
 type Tab = 'auto' | 'manual';
+type View = 'types' | 'engines' | 'history';
 interface HistoryRow {
-  row: 'campaign' | 'run'; id: number; campaign_id: number | null; name: string; status: string; kind: Kind; auto: boolean;
-  total: number; sent: number; read: number; failed: number; created_at: string;
+  row: 'campaign' | 'run'; id: number; campaign_id: number | null; name: string; status: string; kind: Kind; auto: boolean; engine: 'waha' | 'meta' | null;
+  total: number; sent: number; delivered: number; read: number; failed: number; created_at: string;
+}
+interface RunsPage {
+  rows: HistoryRow[]; limit: number; offset: number;
+  stats: { runs: number; campaigns: number; total: number; sent: number; delivered: number; read: number; failed: number };
 }
 const AUTO: Record<Kind, { title: string; status: string }> = {
   marks: { title: 'Daily Marks Report', status: '/oneclick/marks-report' },   // the weekly one has its own card inside
   fees: { title: 'Fee reminders', status: '/oneclick/fees-report' },
   birthday: { title: 'Birthday wishes', status: '/oneclick/birthdays' },
 };
+/** The engine switches that belong to each type (marks has four: daily, weekly, batch, manual). */
+const USES_OF: Record<Kind, Use[]> = { marks: ['marks_daily', 'marks_weekly', 'marks_batch', 'marks_manual'], fees: ['fees'], birthday: ['birthday'] };
+const VIEWS: [View, string][] = [['types', '🗂 Notification types'], ['engines', '⚙️ Sending engines'], ['history', '🕘 History']];
+const tabClass = (on: boolean) => `-mb-px flex items-center gap-1.5 border-b-2 px-3 py-2 text-sm ${on ? 'border-brand-700 font-medium text-brand-800' : 'border-transparent text-slate-500 hover:text-slate-700'}`;
 
 export default function OneClick() {
   const [params, setParams] = useSearchParams();
   const kind = (params.get('kind') as Kind | null) ?? null;
+  const inKind = !!(kind && KINDS[kind]);
+  const v = params.get('view');
+  const view: View = inKind ? 'types' : v === 'engines' || v === 'history' ? v : 'types';
   const tab: Tab = params.get('tab') === 'manual' ? 'manual' : 'auto';
+  const meta = useMeta();
+  const onMeta = meta ? (Object.keys(meta.config.engines) as Use[]).filter((u) => meta.config.engines[u] === 'meta').length : 0;
   return (
     <>
-      <PageHeader title={kind && KINDS[kind] ? `${KINDS[kind].icon} ${KINDS[kind].title}` : 'Special notifications'}
-        subtitle="Personalised messages to parents, filled in from the school system — automatically on a schedule, or by hand"
-        actions={kind && <button className="btn-secondary" onClick={() => setParams({})}>← Special notifications</button>} />
-      {kind && KINDS[kind] ? (
-        <div className="space-y-5">
-          <div className="flex w-fit gap-1 rounded-xl bg-slate-100 p-1 text-sm">
-            {([['auto', '⏱ Automatic (scheduled)'], ['manual', '✋ Manual']] as const).map(([k, l]) => (
-              <button key={k} onClick={() => setParams({ kind, tab: k })} className={`rounded-lg px-4 py-1.5 ${tab === k ? 'bg-white font-semibold text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'}`}>{l}</button>))}
-          </div>
-          {tab === 'auto'
-            ? (kind === 'marks' ? <><DailyMarksReport /><WeeklyMarksReport /><BatchSchedules /></> : kind === 'fees' ? <FeesReminders /> : <BirthdayWishes />)
-            : kind === 'birthday' ? <BirthdayManual /> : <Flow key={kind} kind={kind} />}
-          <History kind={kind} />
-        </div>
-      ) : <Home onPick={(k) => setParams({ kind: k })} />}
+      <PageHeader title="Special notifications" subtitle="Personalised messages to parents, filled in from the school system — automatically on a schedule, or by hand" />
+      <div className="mb-5 flex gap-1 overflow-x-auto border-b border-slate-200">
+        {VIEWS.map(([k, l]) => (
+          <button key={k} onClick={() => setParams(k === 'types' ? {} : { view: k })} className={tabClass(view === k)}>
+            {l}
+            {k === 'types' && inKind && <span className="rounded-full bg-slate-100 px-1.5 text-[11px] text-slate-500">{KINDS[kind!].title}</span>}
+            {k === 'engines' && meta && <span className="rounded-full bg-slate-100 px-1.5 text-[11px] text-slate-500">{onMeta ? `${onMeta} on Meta` : 'all WAHA'}</span>}
+          </button>
+        ))}
+      </div>
+      {view === 'types' && (inKind
+        ? <KindView kind={kind!} tab={tab} onTab={(t) => setParams({ kind: kind!, tab: t })} onBack={() => setParams({})} />
+        : <Types onPick={(k) => setParams({ kind: k })} />)}
+      {view === 'engines' && <Engines />}
+      {view === 'history' && <RunHistory />}
     </>
   );
 }
 
-function Home({ onPick }: { onPick: (k: Kind) => void }) {
+// ---------- Tab 1: notification types ----------
+
+function Types({ onPick }: { onPick: (k: Kind) => void }) {
   return (
-    <div className="space-y-6">
+    <div className="space-y-4">
+      <p className="text-sm text-slate-600">Each type runs by itself on its schedule, and can also be sent by hand. Open one to set it up or send it.</p>
       <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
         {(Object.keys(KINDS) as Kind[]).map((k) => <KindCard key={k} kind={k} onPick={() => onPick(k)} />)}
       </div>
-      <EnginesCard />
-      <History />
     </div>
   );
 }
 
 function KindCard({ kind, onPick }: { kind: Kind; onPick: () => void }) {
   const { data } = useLoad(() => api.get<{ settings: { enabled: boolean }; running: boolean; nextRuns?: string[]; nextRun?: { at: string } | null }>(AUTO[kind].status), [kind], 60_000);
+  const meta = useMeta();
   const on = data?.settings.enabled;
   const next = data?.nextRuns?.[0] ?? data?.nextRun?.at;
+  const engines = meta ? [...new Set(USES_OF[kind].map((u) => meta.config.engines[u] ?? 'waha'))] : [];
   return (
     <button onClick={onPick} className="card group p-5 text-left transition hover:border-brand-600 hover:shadow-md">
       <div className="flex items-start justify-between gap-3">
@@ -105,33 +122,233 @@ function KindCard({ kind, onPick }: { kind: Kind; onPick: () => void }) {
       <p className="mt-2 text-xs text-slate-500">
         {AUTO[kind].title}: {!data ? '…' : on ? (next ? `next ${fmtDate(next)}` : 'no run coming up') : 'off'}
       </p>
+      {engines.length > 0 && (
+        <p className="mt-0.5 text-xs text-slate-500">
+          Sends with: {engines.length > 1 ? 'WAHA and Meta Cloud API (varies by report)' : engines[0] === 'meta' ? '☁️ Meta Cloud API' : '📱 WAHA'}
+        </p>
+      )}
       <span className="mt-3 inline-block text-sm font-medium text-brand-700 group-hover:underline">Open — automatic & manual →</span>
     </button>
   );
 }
 
-/** Every run, scheduled or manual, newest first. Scheduled runs that had nothing to send show up too. */
-function History({ kind }: { kind?: Kind }) {
-  const { data } = useLoad(() => api.get<HistoryRow[]>('/oneclick/history'), [], 30_000);
-  const rows = (data ?? []).filter((h) => !kind || h.kind === kind);
+function KindView({ kind, tab, onTab, onBack }: { kind: Kind; tab: Tab; onTab: (t: Tab) => void; onBack: () => void }) {
   return (
-    <Card title={kind ? 'History' : 'History — all runs'}>
-      {rows.length ? (
-        <table className="table">
-          <thead><tr><th>When</th>{!kind && <th>Kind</th>}<th>Run</th><th>How</th><th>Status</th><th className="text-right">Sent</th><th className="text-right">Read</th></tr></thead>
-          <tbody>{rows.map((h) => (
-            <tr key={`${h.row}-${h.id}`}>
-              <td className="whitespace-nowrap text-xs text-slate-500">{fmtDate(h.created_at)}</td>
-              {!kind && <td className="whitespace-nowrap text-sm">{KINDS[h.kind]?.icon} {KINDS[h.kind]?.title ?? h.kind}</td>}
-              <td>{h.campaign_id ? <Link to={`/campaigns/${h.campaign_id}`} className="font-medium text-brand-700 hover:underline">{h.name}</Link> : <span className="text-slate-700">{h.name}</span>}</td>
-              <td><Badge tone={h.auto ? 'violet' : 'blue'}>{h.auto ? 'Automatic' : 'Manual'}</Badge></td>
-              <td><Badge tone={h.status === 'nothing to send' ? 'slate' : statusTone(h.status)}>{h.status}</Badge></td>
-              <td className="text-right tabular-nums">{h.campaign_id ? `${h.sent}/${h.total}` : '—'}</td>
-              <td className="text-right tabular-nums">{h.campaign_id ? h.read : '—'}</td>
-            </tr>))}</tbody>
-        </table>
-      ) : <p className="text-sm text-slate-500">Nothing has run yet.</p>}
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-center gap-3">
+        <button className="text-sm text-brand-700 hover:underline" onClick={onBack}>← All types</button>
+        <h2 className="text-lg font-semibold text-slate-900">{KINDS[kind].icon} {KINDS[kind].title}</h2>
+        <span className="flex-1" />
+        <div className="flex w-fit gap-1 rounded-xl bg-slate-100 p-1 text-sm">
+          {([['auto', '⏱ Automatic (scheduled)'], ['manual', '✋ Manual']] as const).map(([k, l]) => (
+            <button key={k} onClick={() => onTab(k)} className={`rounded-lg px-4 py-1.5 ${tab === k ? 'bg-white font-semibold text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'}`}>{l}</button>))}
+        </div>
+      </div>
+      {tab === 'auto'
+        ? (kind === 'marks' ? <><DailyMarksReport /><WeeklyMarksReport /><BatchSchedules /></> : kind === 'fees' ? <FeesReminders /> : <BirthdayWishes />)
+        : kind === 'birthday' ? <BirthdayManual /> : <Flow key={kind} kind={kind} />}
+      <RecentRuns kind={kind} />
+    </div>
+  );
+}
+
+/** The last few runs of one type, with a way into the full History tab. */
+function RecentRuns({ kind }: { kind: Kind }) {
+  const { data } = useLoad(() => api.get<RunsPage>(`/oneclick/runs?type=${kind}&limit=5`), [kind], 30_000);
+  return (
+    <Card title="Recent runs" actions={<Link to={`/notify?view=history&type=${kind}`} className="text-xs text-brand-700 hover:underline">All {KINDS[kind].title.toLowerCase()} runs →</Link>}>
+      {data?.rows.length ? <RunsTable rows={data.rows} showKind={false} /> : <p className="text-sm text-slate-500">{data ? 'Nothing has run yet.' : 'Loading…'}</p>}
     </Card>
+  );
+}
+
+// ---------- Tab 2: sending engines ----------
+
+function Engines() {
+  return (
+    <div className="space-y-5">
+      <EnginesCard />
+      <div className="grid gap-5 lg:grid-cols-2">
+        <WahaStatus />
+        <MetaStatus />
+      </div>
+    </div>
+  );
+}
+
+interface WahaNumber { id: number; label: string; phone: string | null; status: string; paused: boolean; pause_reason: string | null; sent_today: number; effective_cap: number }
+
+function WahaStatus() {
+  const { data } = useLoad(() => api.get<WahaNumber[]>('/numbers'), [], 30_000);
+  const working = (data ?? []).filter((n) => n.status === 'WORKING' && !n.paused).length;
+  return (
+    <Card title="📱 WAHA — the school's linked phones" actions={<Link to="/numbers" className="text-xs text-brand-700 hover:underline">Manage numbers →</Link>}>
+      {!data ? <p className="text-sm text-slate-500">Loading…</p> : !data.length ? <p className="text-sm text-slate-500">No phone linked yet — add one under Numbers.</p> : (
+        <>
+          <p className="mb-2 text-xs text-slate-500">{working} of {data.length} ready to send. Messages spread across the ready phones, within each phone's daily limit.</p>
+          <div className="divide-y divide-slate-100">
+            {data.map((n) => (
+              <div key={n.id} className="flex flex-wrap items-center gap-2 py-2 text-sm">
+                <span className="min-w-0 flex-1 truncate font-medium text-slate-800">{n.label} <span className="font-normal text-slate-500"><Phone value={n.phone} /></span></span>
+                <span className="text-xs tabular-nums text-slate-500">{n.sent_today}/{n.effective_cap} today</span>
+                {n.paused ? <Badge tone="amber">paused</Badge> : <Badge tone={n.status === 'WORKING' ? 'green' : 'red'}>{n.status === 'WORKING' ? 'connected' : n.status.toLowerCase().replace(/_/g, ' ')}</Badge>}
+              </div>
+            ))}
+          </div>
+        </>
+      )}
+    </Card>
+  );
+}
+
+function MetaStatus() {
+  const meta = useMeta();
+  const toast = useToast();
+  const [busy, setBusy] = useState(false);
+  const check = async () => {
+    setBusy(true);
+    try { const templates = await api.post<MetaTemplate[]>('/meta/templates/sync'); setMetaCache({ templates }); toast('Template status updated from Meta'); }
+    catch (e) { toast((e as Error).message, 'error'); } finally { setBusy(false); }
+  };
+  if (!meta) return <Card title="☁️ Meta Cloud API"><p className="text-sm text-slate-500">Loading…</p></Card>;
+  const c = meta.config;
+  const sender = c.numbers.find((n) => n.sends);
+  const approved = meta.templates.filter((t) => t.status === 'APPROVED').length;
+  return (
+    <Card title="☁️ Meta Cloud API" actions={<Link to="/settings?tab=meta" className="text-xs text-brand-700 hover:underline">Setup & templates →</Link>}>
+      <div className="mb-3 space-y-1 text-sm">
+        <div className="flex items-center gap-2"><span className="w-40 text-slate-500">Connection</span><Badge tone={c.ready ? 'green' : 'amber'}>{c.ready ? 'set up' : 'not set up'}</Badge></div>
+        <div className="flex items-center gap-2"><span className="w-40 text-slate-500">Sends from</span><span className="text-slate-800">{sender ? <>{sender.display_phone ?? sender.phone_number_id}{sender.verified_name && <span className="text-slate-500"> · {sender.verified_name}</span>}</> : '—'}</span></div>
+        <div className="flex items-center gap-2"><span className="w-40 text-slate-500">Replies & delivery ticks</span>
+          <Badge tone={c.hasAppSecret ? 'green' : 'amber'}>{c.hasAppSecret ? 'received' : 'off — save the app secret'}</Badge></div>
+        <div className="flex items-center gap-2"><span className="w-40 text-slate-500">Templates approved</span><span className="text-slate-800">{approved} of {meta.templates.length}</span></div>
+      </div>
+      <div className="overflow-x-auto"><table className="table">
+        <thead><tr><th>Template</th><th>Used for</th><th>Status</th></tr></thead>
+        <tbody>{meta.templates.map((t) => (
+          <tr key={`${t.name}-${t.language}`}>
+            <td className="font-mono text-xs">{t.name}</td>
+            <td className="text-xs text-slate-600">{t.uses.length ? t.uses.join(', ') : 'Inbox replies'}</td>
+            <td className="whitespace-nowrap">
+              <Badge tone={STATUS_TONE[t.status] ?? 'slate'}>{statusText(t.status)}</Badge>
+              {t.metaCategory && t.metaCategory !== t.category && <div className="mt-0.5 text-[11px] text-amber-700">Meta filed it as {t.metaCategory.toLowerCase()}</div>}
+              {t.reason && <div className="mt-0.5 text-[11px] text-red-600">{t.reason}</div>}
+            </td>
+          </tr>))}</tbody>
+      </table></div>
+      <div className="mt-3 flex justify-end"><button className="btn-secondary px-3 py-1 text-xs" disabled={busy || !c.ready} onClick={check}>{busy ? 'Checking…' : '↻ Check status'}</button></div>
+    </Card>
+  );
+}
+
+// ---------- Tab 3: history ----------
+
+const PAGE = 25;
+
+/** Every run, scheduled or by hand, newest first — filterable, a page at a time, with totals for what matches. */
+function RunHistory() {
+  const [params, setParams] = useSearchParams();
+  const f = { type: params.get('type') ?? '', how: params.get('how') ?? '', engine: params.get('engine') ?? '', result: params.get('result') ?? '', q: params.get('q') ?? '' };
+  const page = Math.max(0, Number(params.get('page')) || 0);
+  const set = (patch: Partial<Record<keyof typeof f | 'page', string>>) => {
+    const next = new URLSearchParams(params);
+    next.set('view', 'history');
+    for (const [k, v] of Object.entries(patch)) { if (v) next.set(k, v); else next.delete(k); }
+    if (!('page' in patch)) next.delete('page');
+    setParams(next, { replace: true });
+  };
+  const [search, setSearch] = useState(f.q);
+  useEffect(() => { const t = setTimeout(() => { if (search.trim() !== f.q) set({ q: search.trim() }); }, 350); return () => clearTimeout(t); }, [search]);
+  const qs = new URLSearchParams({ type: f.type, how: f.how, engine: f.engine, result: f.result, search: f.q, limit: String(PAGE), offset: String(page * PAGE) }).toString();
+  const { data, error } = useLoad(() => api.get<RunsPage>(`/oneclick/runs?${qs}`), [qs], 30_000);
+  const s = data?.stats;
+  const filtered = !!(f.type || f.how || f.engine || f.result || f.q);
+  const pct = (a: number, b: number) => (b ? `${Math.round((a / b) * 100)}%` : '—');
+  return (
+    <div className="space-y-4">
+      <div className="card flex flex-wrap items-end gap-3 p-3">
+        <Field label="Type">
+          <select className="input w-40" value={f.type} onChange={(e) => set({ type: e.target.value })}>
+            <option value="">All types</option>
+            {(Object.keys(KINDS) as Kind[]).map((k) => <option key={k} value={k}>{KINDS[k].icon} {KINDS[k].title}</option>)}
+          </select>
+        </Field>
+        <Field label="How">
+          <select className="input w-32" value={f.how} onChange={(e) => set({ how: e.target.value })}>
+            <option value="">Any</option><option value="auto">Automatic</option><option value="manual">Manual</option>
+          </select>
+        </Field>
+        <Field label="Engine">
+          <select className="input w-36" value={f.engine} onChange={(e) => set({ engine: e.target.value })}>
+            <option value="">Any</option><option value="waha">📱 WAHA</option><option value="meta">☁️ Meta Cloud API</option>
+          </select>
+        </Field>
+        <Field label="Result">
+          <select className="input w-36" value={f.result} onChange={(e) => set({ result: e.target.value })}>
+            <option value="">Any</option><option value="sent">Messages sent</option><option value="failed">Had failures</option><option value="empty">Nothing to send</option>
+          </select>
+        </Field>
+        <Field label="Search">
+          <input className="input w-48" value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Run name, e.g. 10TH A" />
+        </Field>
+        {filtered && <button className="btn-ghost mb-0.5 text-xs" onClick={() => { setSearch(''); setParams({ view: 'history' }, { replace: true }); }}>Clear filters</button>}
+      </div>
+
+      <ErrorNote error={error} />
+      {s && (
+        <div className="grid grid-cols-2 gap-3 md:grid-cols-5">
+          <Stat label="Runs" value={s.runs.toLocaleString('en-IN')} hint={`${s.campaigns.toLocaleString('en-IN')} sent messages`} />
+          <Stat label="Messages sent" value={s.sent.toLocaleString('en-IN')} hint={`of ${s.total.toLocaleString('en-IN')} queued`} />
+          <Stat label="Delivered" value={s.delivered.toLocaleString('en-IN')} hint={`${pct(s.delivered, s.sent)} of sent`} />
+          <Stat label="Read" value={s.read.toLocaleString('en-IN')} hint={`${pct(s.read, s.sent)} of sent`} />
+          <Stat label="Failed" value={s.failed.toLocaleString('en-IN')} tone={s.failed ? 'red' : undefined} hint={s.failed ? 'open a run to see why' : 'none'} />
+        </div>
+      )}
+
+      <Card>
+        {!data ? <p className="text-sm text-slate-500">Loading…</p> : data.rows.length ? (
+          <>
+            <RunsTable rows={data.rows} showKind />
+            <div className="mt-3 flex items-center gap-2 text-xs text-slate-500">
+              <span>{data.offset + 1}–{data.offset + data.rows.length} of {s!.runs.toLocaleString('en-IN')}</span>
+              <span className="flex-1" />
+              <button className="btn-secondary px-3 py-1 text-xs" disabled={page === 0} onClick={() => set({ page: String(page - 1) })}>← Newer</button>
+              <button className="btn-secondary px-3 py-1 text-xs" disabled={data.offset + data.rows.length >= s!.runs} onClick={() => set({ page: String(page + 1) })}>Older →</button>
+            </div>
+          </>
+        ) : <p className="text-sm text-slate-500">{filtered ? 'No runs match these filters.' : 'Nothing has run yet.'}</p>}
+      </Card>
+    </div>
+  );
+}
+
+function RunsTable({ rows, showKind }: { rows: HistoryRow[]; showKind: boolean }) {
+  return (
+    <div className="overflow-x-auto">
+      <table className="table">
+        <thead><tr>
+          <th>When</th><th>Run</th><th>Status</th>
+          <th className="text-right">Sent</th><th className="text-right">Delivered</th><th className="text-right">Read</th><th className="text-right">Failed</th>
+        </tr></thead>
+        <tbody>{rows.map((h) => (
+          <tr key={`${h.row}-${h.id}`}>
+            <td className="whitespace-nowrap text-xs text-slate-500">{fmtDate(h.created_at)}</td>
+            <td className="min-w-56">
+              {h.campaign_id ? <Link to={`/campaigns/${h.campaign_id}`} className="font-medium text-brand-700 hover:underline">{h.name}</Link> : <span className="text-slate-700">{h.name}</span>}
+              <div className="mt-0.5 text-[11px] text-slate-500">
+                {showKind && <>{KINDS[h.kind]?.icon} {KINDS[h.kind]?.title ?? h.kind} · </>}
+                <span className={h.auto ? 'text-violet-700' : 'text-blue-700'}>{h.auto ? 'Automatic' : 'Manual'}</span>
+                {h.engine && <> · {h.engine === 'meta' ? '☁️ Meta Cloud API' : '📱 WAHA'}</>}
+              </div>
+            </td>
+            <td><Badge tone={h.status === 'nothing to send' || h.status === 'no birthdays' ? 'slate' : statusTone(h.status)}>{h.status}</Badge></td>
+            <td className="whitespace-nowrap text-right tabular-nums">{h.campaign_id ? `${h.sent}/${h.total}` : '—'}</td>
+            <td className="text-right tabular-nums">{h.campaign_id ? h.delivered : '—'}</td>
+            <td className="text-right tabular-nums">{h.campaign_id ? h.read : '—'}</td>
+            <td className={`text-right tabular-nums ${h.failed ? 'text-red-600' : ''}`}>{h.campaign_id ? h.failed : '—'}</td>
+          </tr>))}</tbody>
+      </table>
+    </div>
   );
 }
 

@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, Get, Injectable, NotFoundException, Post } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Get, Injectable, NotFoundException, Post, Query } from '@nestjs/common';
 import { randomBytes } from 'crypto';
 import { Db } from '../db/db.service';
 import { SettingsService } from '../settings/settings.service';
@@ -221,34 +221,65 @@ export class OneClickService {
 
   /** Every marks / fees / birthday send (scheduled or by hand), plus scheduled runs that sent nothing or failed. Newest first. */
   history() {
-    return this.db.query(
-      `select * from (
-         select 'campaign' as row, id, id as campaign_id, name, status, total, sent, delivered, read, failed, skipped, created_at,
-                audience->'oneClick'->>'kind' as kind, coalesce((audience->'oneClick'->>'auto')::boolean, false) as auto, null::jsonb as summary
-         from campaigns where audience ? 'oneClick'
-         union all
-         select 'run', id, null, 'Daily Marks Report', case when ok then 'nothing to send' when ok is null then 'running' else 'failed' end,
-                0, 0, 0, 0, 0, 0, started_at, 'marks', true, summary
-         from marks_runs where campaign_id is null
-         union all
-         select 'run', id, null, 'Weekly Marks Report', case when ok then 'nothing to send' when ok is null then 'running' else 'failed' end,
-                0, 0, 0, 0, 0, 0, started_at, 'marks', not manual, summary
-         from marks_weekly_runs where campaign_id is null
-         union all
-         select 'run', r.id, null, 'Batch: ' || s.name, case when r.ok then 'nothing to send' when r.ok is null then 'running' else 'failed' end,
-                0, 0, 0, 0, 0, 0, r.started_at, s.kind, not r.manual, r.summary
-         from schedule_runs r join notification_schedules s on s.id = r.schedule_id where r.campaign_id is null
-         union all
-         select 'run', id, null, 'Fee reminders', case when ok then 'nothing to send' when ok is null then 'running' else 'failed' end,
-                0, 0, 0, 0, 0, 0, started_at, 'fees', true, summary
-         from fees_runs where campaign_id is null
-         union all
-         select 'run', id, null, 'Birthday wishes', case when ok then 'no birthdays' when ok is null then 'running' else 'failed' end,
-                0, 0, 0, 0, 0, 0, started_at, 'birthday', not manual, summary
-         from birthday_runs where campaign_id is null and ok is not true   -- a day without birthdays is not worth a row
-       ) h order by created_at desc limit 30`);
+    return this.db.query(`select * from (${HISTORY}) h order by created_at desc limit 30`);
+  }
+
+  /** The History tab: the same runs, filtered and a page at a time, with totals for everything that matches. */
+  async runs(q: RunsQuery) {
+    const where: string[] = [];
+    const params: unknown[] = [];
+    const add = (sql: string, v: unknown) => { params.push(v); where.push(sql.replace('?', `$${params.length}`)); };
+    if (q.type && ['marks', 'fees', 'birthday'].includes(q.type)) add('kind = ?', q.type);
+    if (q.how === 'auto') where.push('auto');
+    else if (q.how === 'manual') where.push('not auto');
+    if (q.engine === 'waha' || q.engine === 'meta') add('engine = ?', q.engine);
+    if (q.result === 'sent') where.push(`row = 'campaign' and status <> 'cancelled'`);
+    else if (q.result === 'failed') where.push(`(status = 'failed' or failed > 0)`);
+    else if (q.result === 'empty') where.push(`row = 'run' and status in ('nothing to send', 'no birthdays')`);
+    const search = String(q.search ?? '').trim().slice(0, 100);
+    if (search) add(`name ilike ? escape '\\'`, `%${search.replace(/[\\%_]/g, (c) => `\\${c}`)}%`);
+    const cond = where.length ? `where ${where.join(' and ')}` : '';
+    const limit = Math.min(100, Math.max(1, Math.round(Number(q.limit) || 25)));
+    const offset = Math.max(0, Math.round(Number(q.offset) || 0));
+    const [rows, stats] = await Promise.all([
+      this.db.query(`select * from (${HISTORY}) h ${cond} order by created_at desc, id desc limit ${limit} offset ${offset}`, params),
+      this.db.one<{ runs: number; campaigns: number; total: number; sent: number; delivered: number; read: number; failed: number }>(
+        `select count(*)::int runs, count(*) filter (where row = 'campaign')::int campaigns, coalesce(sum(total),0)::int total, coalesce(sum(sent),0)::int sent,
+                coalesce(sum(delivered),0)::int delivered, coalesce(sum(read),0)::int read, coalesce(sum(failed),0)::int failed
+           from (${HISTORY}) h ${cond}`, params),
+    ]);
+    return { rows, stats, limit, offset };
   }
 }
+
+export interface RunsQuery { type?: string; how?: string; engine?: string; result?: string; search?: string; limit?: string; offset?: string }
+
+// Campaigns started from Special notifications, plus scheduled runs that ended without one (nothing to send, failed, running)
+const HISTORY = `
+  select 'campaign' as row, id, id as campaign_id, name, status, total, sent, delivered, read, failed, skipped, created_at,
+         audience->'oneClick'->>'kind' as kind, coalesce((audience->'oneClick'->>'auto')::boolean, false) as auto, engine, null::jsonb as summary
+  from campaigns where audience ? 'oneClick'
+  union all
+  select 'run', id, null, 'Daily Marks Report', case when ok then 'nothing to send' when ok is null then 'running' else 'failed' end,
+         0, 0, 0, 0, 0, 0, started_at, 'marks', true, null, summary
+  from marks_runs where campaign_id is null
+  union all
+  select 'run', id, null, 'Weekly Marks Report', case when ok then 'nothing to send' when ok is null then 'running' else 'failed' end,
+         0, 0, 0, 0, 0, 0, started_at, 'marks', not manual, null, summary
+  from marks_weekly_runs where campaign_id is null
+  union all
+  select 'run', r.id, null, 'Batch: ' || s.name, case when r.ok then 'nothing to send' when r.ok is null then 'running' else 'failed' end,
+         0, 0, 0, 0, 0, 0, r.started_at, s.kind, not r.manual, null, r.summary
+  from schedule_runs r join notification_schedules s on s.id = r.schedule_id where r.campaign_id is null
+  union all
+  select 'run', id, null, 'Fee reminders', case when ok then 'nothing to send' when ok is null then 'running' else 'failed' end,
+         0, 0, 0, 0, 0, 0, started_at, 'fees', true, null, summary
+  from fees_runs where campaign_id is null
+  union all
+  select 'run', id, null, 'Birthday wishes', case when ok then 'no birthdays' when ok is null then 'running' else 'failed' end,
+         0, 0, 0, 0, 0, 0, started_at, 'birthday', not manual, null, summary
+  from birthday_runs where campaign_id is null and ok is not true   -- a day without birthdays is not worth a row
+`;
 
 @Controller('oneclick')
 export class OneClickController {
@@ -258,4 +289,5 @@ export class OneClickController {
   @Post('render') render(@Body() b: any) { return this.oc.render(b); }
   @Post('send') send(@Body() b: any) { return this.oc.send(b); }
   @Get('history') history() { return this.oc.history(); }
+  @Get('runs') runs(@Query() q: RunsQuery) { return this.oc.runs(q); }
 }
