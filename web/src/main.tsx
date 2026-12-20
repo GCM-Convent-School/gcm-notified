@@ -14,3 +14,6 @@ createRoot(document.getElementById('root')!).render(
     </BrowserRouter>
   </StrictMode>,
 );
+
+// A successful start means the update reload (see App.tsx) worked; allow it again next time
+setTimeout(() => sessionStorage.removeItem('reloaded-for-update'), 10_000);

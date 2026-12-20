@@ -29,12 +29,24 @@ async function bootstrap() {
   // Dashboard (built React app) — served for every non-API route
   const web = join(__dirname, '..', 'public');
   if (existsSync(web)) {
-    app.useStaticAssets(web, { index: false, maxAge: '1h' });
+    // Built files have a content hash in their name, so browsers may keep them for a year; index.html is
+    // always re-checked, so a redeploy shows up on the next page load.
+    app.useStaticAssets(web, {
+      index: false,
+      setHeaders: (res: Response, path: string) => {
+        res.setHeader('Cache-Control', /[\\/]assets[\\/]/.test(path) ? 'public, max-age=31536000, immutable' : 'no-cache');
+      },
+    });
     app.use((req: Request, res: Response, next: NextFunction) => {
       if (req.method !== 'GET' || req.path.startsWith('/api')) return next();
+      if (req.path.startsWith('/assets/')) return res.status(404).end();   // an old file after a redeploy: don't answer with the page
+      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(join(web, 'index.html'));
     });
   }
+
+  // On redeploy, never hang on shutdown: stop within 10 s even if a request or query is stuck
+  process.once('SIGTERM', () => setTimeout(() => process.exit(0), 10_000).unref());
 
   await app.listen(config.port, '0.0.0.0');
   Logger.log(`GCM Notified listening on :${config.port} (${config.publicUrl})`, 'Bootstrap');

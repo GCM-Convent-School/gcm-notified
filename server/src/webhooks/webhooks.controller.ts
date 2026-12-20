@@ -56,8 +56,9 @@ export class WebhooksController {
     if (!status || !id) return;
     await this.inbox.ack(id, status).catch(() => undefined);
     const short = id.split('_').pop() ?? id;
+    // Indexed (017_speed): the full id, or the same last part after "_"
     const rows = await this.db.query<{ id: number; status: string; campaign_id: number | null }>(
-      `select id, status, campaign_id from messages where waha_id = $1 or waha_id like '%' || $2 limit 5`, [id, `_${short}`]);
+      `select id, status, campaign_id from messages where waha_id = $1 or substring(waha_id from '[^_]+$') = $2 limit 5`, [id, short]);
     for (const m of rows) {
       if ((RANK[m.status] ?? 9) >= RANK[status]) continue; // never downgrade
       await this.db.query('update messages set status=$2, ack_at=now() where id=$1', [m.id, status]);

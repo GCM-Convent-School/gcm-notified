@@ -24,6 +24,7 @@ const WARMUP_FIELDS = ['age_months', 'avg_chats_day', 'is_business', 'saved_by_c
 export class NumbersService implements OnApplicationBootstrap {
   private readonly log = new Logger('Numbers');
   private pendingDisconnect = new Map<number, NodeJS.Timeout>();
+  private blipSince = new Map<number, number>();   // when a WORKING number dropped (for "reconnected after Ns")
   /** Group refreshes are heavy for WAHA: never run two at once, for any number. */
   private refreshing: number | null = null;
   private detecting = new Set<number>();
@@ -307,11 +308,19 @@ export class NumbersService implements OnApplicationBootstrap {
     const phone = phoneFromChatId(me?.id ?? null) ?? n.phone;
     if (n.status === status && phone === n.phone) return;
     await this.db.query('update wa_numbers set status=$2, status_at=now(), phone=$3, push_name=coalesce($4, push_name) where id=$1', [n.id, status, phone, me?.pushName ?? null]);
-    await this.db.event('status', `"${n.label}" ${n.status} → ${status}`, status === 'WORKING' ? 'info' : 'warn');
+    // WhatsApp drops and restores the linked-device connection several times a day. A drop that recovers within
+    // 2 minutes is logged once, quietly; only a real outage (still down after 2 minutes) is a warning.
+    const blip = this.pendingDisconnect.has(n.id);
+    if (status === 'WORKING' && blip) {
+      const secs = Math.max(1, Math.round((Date.now() - (this.blipSince.get(n.id) ?? Date.now())) / 1000));
+      await this.db.event('status', `"${n.label}" reconnected after a short drop (${secs}s)`);
+    } else if (!(n.status === 'WORKING' && status !== 'WORKING') && !blip) {
+      await this.db.event('status', `"${n.label}" ${n.status} → ${status}`, status === 'WORKING' ? 'info' : 'warn');
+    }
 
     if (status === 'WORKING') {
       const t = this.pendingDisconnect.get(n.id);
-      if (t) { clearTimeout(t); this.pendingDisconnect.delete(n.id); }
+      if (t) { clearTimeout(t); this.pendingDisconnect.delete(n.id); this.blipSince.delete(n.id); }
       // Freshly linked: give WhatsApp a moment to sync chat history, then read the warm-up details
       if (n.warmup_source === 'pending') {
         setTimeout(() => this.detect(n.id, true).catch((e) => this.log.warn(`Auto-detect for "${n.label}" failed: ${e.message}`)), 45_000);
@@ -322,10 +331,13 @@ export class NumbersService implements OnApplicationBootstrap {
       await this.db.query('update wa_numbers set disconnects_today = disconnects_today + 1 where id=$1', [n.id]);
       // Debounce short reconnect blips: alert only if still not WORKING after 2 minutes
       if (!this.pendingDisconnect.has(n.id)) {
+        this.blipSince.set(n.id, Date.now());
         this.pendingDisconnect.set(n.id, setTimeout(async () => {
           this.pendingDisconnect.delete(n.id);
+          this.blipSince.delete(n.id);
           const cur = await this.db.one<NumberRow>('select * from wa_numbers where id=$1', [n.id]);
           if (cur && cur.status !== 'WORKING') {
+            await this.db.event('status', `"${n.label}" WORKING → ${cur.status} (still down after 2 minutes)`, 'warn');
             await this.alerts.send(`disconnect:${n.id}`, `Number disconnected: ${n.label}`,
               `WhatsApp number "${n.label}" (${maskPhone(cur.phone)}) is ${cur.status} since ${cur.status_at.toISOString()}. Sending from this number is on hold. Open GCM Notified → Numbers to reconnect.`, n.id);
           }

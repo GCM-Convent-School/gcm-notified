@@ -106,8 +106,8 @@ export class InboxService implements OnModuleInit {
   /** The text of the message they answered: a notification we sent, or an earlier chat message. */
   private async bodyOf(waId: string): Promise<string | null> {
     const short = waId.split('_').pop() ?? waId;
-    const sent = await this.db.one<{ body: string }>(`select body from messages where waha_id=$1 or waha_id like '%' || $2 order by id desc limit 1`, [waId, `_${short}`]);
-    const chat = sent ?? await this.db.one<{ body: string }>(`select body from chat_messages where wa_id=$1 or wa_id like '%' || $2 order by id desc limit 1`, [waId, `_${short}`]);
+    const sent = await this.db.one<{ body: string }>(`select body from messages where waha_id=$1 or substring(waha_id from '[^_]+$') = $2 order by id desc limit 1`, [waId, short]);
+    const chat = sent ?? await this.db.one<{ body: string }>(`select body from chat_messages where wa_id=$1 or substring(wa_id from '[^_]+$') = $2 order by id desc limit 1`, [waId, short]);
     return chat ? chat.body.slice(0, 500) : null;
   }
 
@@ -137,7 +137,7 @@ export class InboxService implements OnModuleInit {
   async ack(waId: string, status: string, error: string | null = null) {
     const short = waId.split('_').pop() ?? waId;
     const rows = await this.db.query<{ id: number; status: string }>(
-      `select id, status from chat_messages where direction='out' and (wa_id=$1 or wa_id like '%' || $2) limit 3`, [waId, `_${short}`]);
+      `select id, status from chat_messages where direction='out' and (wa_id=$1 or substring(wa_id from '[^_]+$') = $2) limit 3`, [waId, short]);
     for (const r of rows) {
       if (status === 'failed') await this.db.query(`update chat_messages set status='failed', error=$2 where id=$1`, [r.id, error]);
       else if ((RANK[status] ?? 0) > (RANK[r.status] ?? 0)) await this.db.query(`update chat_messages set status=$2 where id=$1`, [r.id, status]);

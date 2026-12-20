@@ -1,17 +1,24 @@
-import { useEffect, useState } from 'react';
+import { ComponentType, lazy, Suspense, useEffect, useState } from 'react';
 import { Navigate, NavLink, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { api } from './api';
 import Login from './pages/Login';
 import Dashboard from './pages/Dashboard';
-import Numbers from './pages/Numbers';
-import Contacts from './pages/Contacts';
-import Campaigns from './pages/Campaigns';
-import CampaignEditor from './pages/CampaignEditor';
-import CampaignDetail from './pages/CampaignDetail';
-import Settings from './pages/Settings';
-import Activity from './pages/Activity';
-import OneClick from './pages/OneClick';
-import Inbox from './pages/Inbox';
+
+// Every page except the dashboard loads when it is first opened, so the first visit downloads far less.
+// If the app was redeployed while this tab was open, the old page files are gone: reload once to get the new ones.
+const page = <T extends ComponentType<any>>(load: () => Promise<{ default: T }>) => lazy(() => load().catch((e) => {
+  if (!sessionStorage.getItem('reloaded-for-update')) { sessionStorage.setItem('reloaded-for-update', '1'); location.reload(); }
+  throw e;
+}));
+const Numbers = page(() => import('./pages/Numbers'));
+const Contacts = page(() => import('./pages/Contacts'));
+const Campaigns = page(() => import('./pages/Campaigns'));
+const CampaignEditor = page(() => import('./pages/CampaignEditor'));
+const CampaignDetail = page(() => import('./pages/CampaignDetail'));
+const Settings = page(() => import('./pages/Settings'));
+const Activity = page(() => import('./pages/Activity'));
+const OneClick = page(() => import('./pages/OneClick'));
+const Inbox = page(() => import('./pages/Inbox'));
 import { PrivacyProvider } from './components/phone';
 
 const NAV = [
@@ -86,6 +93,7 @@ export default function App() {
         <main className="min-w-0 flex-1 overflow-y-auto p-4 md:p-6">
           <div className="mx-auto max-w-6xl">
             <PrivacyProvider>
+            <Suspense fallback={<p className="py-10 text-center text-sm text-slate-400">Loading…</p>}>
             <Routes>
               <Route path="/" element={<Dashboard />} />
               <Route path="/notify" element={<OneClick />} />
@@ -99,6 +107,7 @@ export default function App() {
               <Route path="/settings" element={<Settings />} />
               <Route path="*" element={<Navigate to="/" replace />} />
             </Routes>
+            </Suspense>
             </PrivacyProvider>
           </div>
         </main>

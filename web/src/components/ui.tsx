@@ -244,7 +244,10 @@ export function useLoad<T>(fn: () => Promise<T>, deps: unknown[] = [], pollMs?: 
     reload();
     if (!pollMs) return;
     const t = setInterval(() => document.visibilityState === 'visible' && reload(), pollMs);
-    return () => clearInterval(t);
+    // Polling pauses while the tab is hidden; catch up as soon as it is shown again
+    const onShow = () => document.visibilityState === 'visible' && reload();
+    document.addEventListener('visibilitychange', onShow);
+    return () => { clearInterval(t); document.removeEventListener('visibilitychange', onShow); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, deps);
   return { data, error, loading, reload, setData };
