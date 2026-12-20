@@ -40,10 +40,36 @@ export interface AppSettings {
   feesReport: FeesReportSettings;      // scheduled fee reminders (message: oneClick.fees.template, shared with manual fees)
   birthdays: BirthdaySettings;         // birthday wishes to both parents, early in the morning of the birthday
   marksWeekly: MarksWeeklySettings;    // Weekly Marks Report: one statement per student for the whole week
+  inbox: InboxSettings;                // parents' WhatsApp replies: alerts, quick replies, automatic answers
   engines: Engines;                    // which engine sends each Special notification: WAHA (our numbers) or Meta Cloud API (approved templates)
   queue: QueueSettings;                // campaign messages that waited too long are dropped instead of sent late (API: api.expireMinutes)
   seededTypes: string[];               // default message types already added once (a removed one is not re-added)
 }
+
+export interface AutoReplyRule { keywords: string[]; reply: string }
+export interface InboxSettings {
+  alerts: boolean;                     // tell the admin (WhatsApp / email) about new replies
+  alertEveryMinutes: number;           // at most one alert per this many minutes, listing what came in
+  quickReplies: string[];              // one click in the reply box
+  autoReply: { enabled: boolean; rules: AutoReplyRule[] };
+  away: { enabled: boolean; start: string; end: string; days: number[]; text: string };   // office hours; outside them the away text goes out
+  autoReplyEveryHours: number;         // one automatic answer per person per this many hours
+  storageLimitMb: number;              // above this, old conversations are deleted: not useful → untagged → useful → still open
+  autoCleanup: boolean;
+}
+export const DEFAULT_INBOX: InboxSettings = {
+  alerts: false, alertEveryMinutes: 30,
+  quickReplies: [
+    'Thank you for your message. We will get back to you shortly.',
+    'Noted, thank you.',
+    'Please contact the school office at the earliest.',
+  ],
+  autoReply: { enabled: false, rules: [{ keywords: ['fees', 'fee'], reply: 'Thank you. For fee details please visit the school office between 9 am and 1 pm, or reply here and we will get back to you.' }] },
+  away: { enabled: false, start: '08:00', end: '15:00', days: [1, 2, 3, 4, 5, 6], text: 'Thank you for your message. The school office is closed right now — we will reply during office hours.' },
+  autoReplyEveryHours: 12,
+  storageLimitMb: 150,
+  autoCleanup: true,
+};
 
 export type Engine = 'waha' | 'meta';
 export interface Engines { marks_daily: Engine; marks_weekly: Engine; marks_manual: Engine; fees: Engine; birthday: Engine }
@@ -192,6 +218,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   queue: { campaignMaxWaitHours: 0 },
   marksWeekly: { enabled: false, day: 6, time: '17:00', skipHolidays: false, template: WEEKLY_TEMPLATE },
   engines: DEFAULT_ENGINES,
+  inbox: DEFAULT_INBOX,
   feesReport: { enabled: false, time: '10:00', repeat: 'weekly', days: [1], every: 7, startDate: '', skipHolidays: true, dueWithinDays: null, minAmount: 0 },
   marksReport: { enabled: false, time: '19:00', days: [1, 2, 3, 4, 5, 6], skipHolidays: true, startFrom: '', rules: DEFAULT_RULES, lines: DEFAULT_LINES, template: STATEMENT_TEMPLATE },
   seededTypes: ['notice', 'invitation', 'fees', 'greeting', 'reminder', 'sos', 'academic'],
@@ -290,6 +317,7 @@ export class SettingsService {
       enabled: !!w.enabled, day: Math.max(0, Math.min(6, Math.round(Number(w.day)))) || 0,
       time: /^([01]\d|2[0-3]):[0-5]\d$/.test(String(w.time)) ? w.time : '17:00', skipHolidays: !!w.skipHolidays, template: wt || WEEKLY_TEMPLATE,
     };
+    next.inbox = cleanInbox(next.inbox);
     next.engines = Object.fromEntries(Object.keys(DEFAULT_ENGINES).map((k) => [k, (next.engines as any)?.[k] === 'meta' ? 'meta' : 'waha'])) as unknown as Engines;
     const hours = (v: unknown, d: number) => (Number.isFinite(Number(v)) && v !== null && v !== '' ? Math.max(0, Math.min(720, Math.round(Number(v)))) : d);
     next.queue = { campaignMaxWaitHours: hours(next.queue?.campaignMaxWaitHours, 0) };   // 0 = never
@@ -360,4 +388,31 @@ function deepMerge(base: any, patch: any): any {
   const out: any = { ...base };
   for (const k of Object.keys(patch)) out[k] = deepMerge(base[k], patch[k]);
   return out;
+}
+
+const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/;
+export function cleanInbox(x: Partial<InboxSettings> | undefined): InboxSettings {
+  const d = DEFAULT_INBOX;
+  const v = x ?? {};
+  const text = (t: unknown, max = 1000) => String(t ?? '').replace(/\r\n/g, '\n').trim().slice(0, max);
+  const away = { ...d.away, ...(v.away ?? {}) };
+  return {
+    alerts: !!v.alerts,
+    alertEveryMinutes: Math.max(5, Math.min(1440, Math.round(Number(v.alertEveryMinutes) || d.alertEveryMinutes))),
+    quickReplies: (Array.isArray(v.quickReplies) ? v.quickReplies : d.quickReplies).map((q) => text(q)).filter(Boolean).slice(0, 30),
+    autoReply: {
+      enabled: !!v.autoReply?.enabled,
+      rules: (Array.isArray(v.autoReply?.rules) ? v.autoReply!.rules : d.autoReply.rules)
+        .map((r) => ({ keywords: [...new Set((Array.isArray(r?.keywords) ? r.keywords : String(r?.keywords ?? '').split(',')).map((k) => text(k, 60).toLowerCase()).filter(Boolean))], reply: text(r?.reply) }))
+        .filter((r) => r.keywords.length && r.reply).slice(0, 30),
+    },
+    away: {
+      enabled: !!away.enabled, start: HHMM.test(String(away.start)) ? away.start : d.away.start, end: HHMM.test(String(away.end)) ? away.end : d.away.end,
+      days: [...new Set((Array.isArray(away.days) ? away.days : d.away.days).map(Number).filter((n) => Number.isInteger(n) && n >= 0 && n <= 6))].sort(),
+      text: text(away.text) || d.away.text,
+    },
+    autoReplyEveryHours: Math.max(1, Math.min(168, Math.round(Number(v.autoReplyEveryHours) || d.autoReplyEveryHours))),
+    storageLimitMb: Math.max(10, Math.min(100_000, Math.round(Number(v.storageLimitMb) || d.storageLimitMb))),
+    autoCleanup: v.autoCleanup !== false,
+  };
 }

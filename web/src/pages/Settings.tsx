@@ -5,6 +5,7 @@ import { Badge, Card, ErrorNote, Field, PageHeader, Toggle, useLoad, useToast } 
 import { MessageTypes } from './settings/MessageTypes';
 import { ApiTab } from './settings/ApiTab';
 import { MetaTab } from './settings/MetaTab';
+import { InboxTab } from './settings/InboxTab';
 import { CallsTab, WaCheckTab } from './settings/NumbersTabs';
 
 const TABS = [
@@ -17,6 +18,7 @@ const TABS = [
   { key: 'alerts', label: 'Alerts', hint: 'When something goes wrong' },
   { key: 'api', label: 'API', hint: 'Send from other systems' },
   { key: 'meta', label: 'Meta Cloud API', hint: 'Official templates, engine switch' },
+  { key: 'inbox', label: 'Inbox', hint: 'Replies, auto-answers, storage' },
   { key: 'school', label: 'School system', hint: 'Frappe sync, status' },
 ] as const;
 type Tab = (typeof TABS)[number]['key'];
@@ -151,6 +153,7 @@ export default function Settings() {
       expireMinutes={s.api.expireMinutes ?? 30} onExpireMinutes={(n) => set('api.expireMinutes', n)}
       speed={s.api.speed ?? 'normal'} onSpeed={(v) => set('api.speed', v)} />,
     meta: <MetaTab />,
+    inbox: <InboxTab v={s.inbox} set={set} adminPhone={s.alerts.adminPhone} />,
     school: (
       <Stack>
         <Card title="Frappe sync">

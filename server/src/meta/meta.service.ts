@@ -18,6 +18,12 @@ interface MetaConfig {
 export interface MetaTemplateRef { name: string; language: string; use: Use }
 interface Queued { id: number; phone: string | null; chat_id: string; body: string; campaign_id: number | null; ignore_opt_out: boolean; template: { name: string; language: string; params: string[] } }
 
+/** Lets the Inbox hear about incoming messages and receipts without a circular dependency. */
+export interface MetaInboxHooks {
+  incoming(msg: any, contacts: any[]): Promise<void>;
+  status(id: string, status: string, error: string | null): Promise<void>;
+}
+
 export class MetaError extends Error {
   constructor(message: string, readonly code: number, readonly status: number) { super(message); }
 }
@@ -47,6 +53,7 @@ export class MetaService implements OnModuleDestroy {
   private stopping = false;
   private heldUntil = 0;                 // after an auth error, wait before trying again
   private alerted = false;
+  inbox: MetaInboxHooks | null = null;
 
   constructor(private readonly db: Db, private readonly settings: SettingsService, private readonly sender: SenderService, private readonly alerts: AlertsService) {}
 
@@ -321,6 +328,52 @@ export class MetaService implements OnModuleDestroy {
     return (await this.db.one<{ attempts: number }>('select attempts from messages where id=$1', [id]))?.attempts ?? 0;
   }
 
+  // ---------- direct sends (Inbox replies; not queued) ----------
+  /** Sends one message right away and returns its wamid. `body` is the Graph API message body without messaging_product / to. */
+  async sendNow(phone: string, body: Record<string, unknown>): Promise<string> {
+    const c = await this.cfg();
+    if (!this.ready(c)) throw new BadRequestException('The Meta Cloud API is not set up (Settings → Meta Cloud API)');
+    if (!config.sendingEnabled) { this.log.log(`[dry-run] Meta reply → ${maskPhone(phone)}`); return `dry-run-meta-${Date.now()}`; }
+    try {
+      const r = await this.graph<{ messages?: { id: string }[] }>(c, `${c.phone_number_id}/messages`, {
+        method: 'POST', body: { messaging_product: 'whatsapp', recipient_type: 'individual', to: metaTo(phone, ''), ...body },
+      });
+      return r.messages?.[0]?.id ?? '';
+    } catch (e) {
+      const err = e as MetaError;
+      if (err.code === 131047) throw new BadRequestException('More than 24 hours since they last wrote — Meta only allows an approved template now');
+      throw new BadRequestException(`Meta said: ${err.message}`);
+    }
+  }
+
+  /** Uploads a file to Meta for sending; returns its media id. */
+  async upload(file: { data: Buffer; mimetype: string; filename: string }): Promise<string> {
+    const c = await this.cfg();
+    if (!config.sendingEnabled) return 'dry-run-media';
+    const form = new FormData();
+    form.append('messaging_product', 'whatsapp');
+    form.append('type', file.mimetype);
+    form.append('file', new Blob([new Uint8Array(file.data)], { type: file.mimetype }), file.filename);
+    const res = await fetch(`https://graph.facebook.com/${c.api_version}/${c.phone_number_id}/media`, {
+      method: 'POST', headers: { Authorization: `Bearer ${c.access_token}` }, body: form, signal: AbortSignal.timeout(60_000),
+    });
+    const j = await res.json().catch(() => ({})) as any;
+    if (!res.ok || !j.id) throw new BadRequestException(`Meta did not take the file: ${j.error?.message ?? `HTTP ${res.status}`}`);
+    return String(j.id);
+  }
+
+  /** Downloads a file a parent sent to the Meta number. */
+  async download(mediaId: string, maxBytes: number): Promise<{ data: Buffer; mimetype: string } | null> {
+    const c = await this.cfg();
+    if (!this.ready(c)) return null;
+    const info = await this.graph<{ url: string; mime_type: string; file_size?: number }>(c, encodeURIComponent(mediaId));
+    if (info.file_size && info.file_size > maxBytes) return null;
+    const res = await fetch(info.url, { headers: { Authorization: `Bearer ${c.access_token}` }, signal: AbortSignal.timeout(60_000) });
+    if (!res.ok) return null;
+    const data = Buffer.from(await res.arrayBuffer());
+    return data.length > maxBytes ? null : { data, mimetype: info.mime_type };
+  }
+
   // ---------- webhook ----------
   async verifyToken() { return (await this.cfg()).verify_token; }
 
@@ -341,13 +394,20 @@ export class MetaService implements OnModuleDestroy {
         }
         if (ch.field !== 'messages') continue;
         for (const st of v.statuses ?? []) await this.onStatus(st);
-        for (const msg of v.messages ?? []) await this.onIncoming(msg);
+        for (const msg of v.messages ?? []) {
+          await this.onIncoming(msg);
+          if (this.inbox) await this.inbox.incoming(msg, v.contacts ?? []).catch((e) => this.log.error(`Inbox: ${(e as Error).message}`));
+        }
       }
     }
   }
 
   private async onStatus(st: any) {
     const status = String(st.status ?? '');
+    if (this.inbox && st.id) {
+      const e = st.errors?.[0];
+      await this.inbox.status(String(st.id), status, status === 'failed' ? `Meta: ${e?.title ?? 'failed'}${e?.error_data?.details ? ` — ${e.error_data.details}` : ''}` : null).catch(() => undefined);
+    }
     const m = await this.db.one<{ id: number; status: string; campaign_id: number | null }>(`select id, status, campaign_id from messages where waha_id=$1`, [String(st.id ?? '')]);
     if (!m) return;
     if (status === 'failed') {

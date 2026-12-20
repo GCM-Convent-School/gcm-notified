@@ -11,11 +11,13 @@ import CampaignDetail from './pages/CampaignDetail';
 import Settings from './pages/Settings';
 import Activity from './pages/Activity';
 import OneClick from './pages/OneClick';
+import Inbox from './pages/Inbox';
 import { PrivacyProvider } from './components/phone';
 
 const NAV = [
   { to: '/', label: 'Dashboard', icon: '◧' },
   { to: '/notify', label: 'Special notifications', icon: '⚡' },
+  { to: '/inbox', label: 'Inbox', icon: '💬' },
   { to: '/campaigns', label: 'Campaigns', icon: '✉' },
   { to: '/contacts', label: 'Contacts', icon: '☰' },
   { to: '/numbers', label: 'Numbers', icon: '☏' },
@@ -28,6 +30,15 @@ export default function App() {
   const nav = useNavigate();
   const [user, setUser] = useState<string | null | undefined>(undefined);
   const [menu, setMenu] = useState(false);
+  const [unread, setUnread] = useState(0);
+  // Unread inbox conversations for the menu badge
+  useEffect(() => {
+    if (!user) return;
+    const load = () => api.get<{ unread: number }>('/inbox/counts').then((r) => setUnread(r.unread)).catch(() => undefined);
+    load();
+    const t = setInterval(load, 20_000);
+    return () => clearInterval(t);
+  }, [user]);
 
   useEffect(() => {
     if (loc.pathname === '/login') { setUser(null); return; }
@@ -56,6 +67,7 @@ export default function App() {
             <NavLink key={n.to} to={n.to} end={n.to === '/'}
               className={({ isActive }) => `flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm ${isActive ? 'bg-brand-50 font-medium text-brand-800' : 'text-slate-600 hover:bg-slate-50'}`}>
               <span className="w-4 text-center opacity-70" aria-hidden>{n.icon}</span>{n.label}
+              {n.to === '/inbox' && unread > 0 && <span className="ml-auto rounded-full bg-green-600 px-1.5 text-[11px] font-semibold text-white">{unread}</span>}
             </NavLink>
           ))}
         </nav>
@@ -77,6 +89,7 @@ export default function App() {
             <Routes>
               <Route path="/" element={<Dashboard />} />
               <Route path="/notify" element={<OneClick />} />
+              <Route path="/inbox" element={<Inbox />} />
               <Route path="/campaigns" element={<Campaigns />} />
               <Route path="/campaigns/:id/edit" element={<CampaignEditor />} />
               <Route path="/campaigns/:id" element={<CampaignDetail />} />

@@ -8,6 +8,7 @@ import { NumbersService } from '../numbers/numbers.service';
 import { SettingsService } from '../settings/settings.service';
 import { WahaClient } from '../waha/waha.client';
 import { SenderService } from '../sender/sender.service';
+import { InboxService } from '../inbox/inbox.service';
 import { phoneFromChatId, maskPhone } from '../common/phone';
 
 // WAHA ack values: -1 ERROR, 0 PENDING, 1 SERVER, 2 DEVICE, 3 READ, 4 PLAYED
@@ -19,7 +20,7 @@ export class WebhooksController {
   private readonly log = new Logger('Webhook');
   constructor(
     private readonly db: Db, private readonly numbers: NumbersService, private readonly settings: SettingsService,
-    private readonly waha: WahaClient, private readonly sender: SenderService,
+    private readonly waha: WahaClient, private readonly sender: SenderService, private readonly inbox: InboxService,
   ) {}
 
   @Public()
@@ -31,7 +32,10 @@ export class WebhooksController {
     try {
       if (ev.event === 'session.status') await this.numbers.onStatus(ev.session, ev.payload?.status, ev.me);
       else if (ev.event === 'message.ack') await this.onAck(ev.payload);
-      else if (ev.event === 'message') await this.onMessage(ev.session, ev.payload);
+      else if (ev.event === 'message') {
+        await this.onMessage(ev.session, ev.payload);
+        await this.inbox.receiveWaha(ev.session, ev.payload).catch((e) => this.log.error(`Inbox: ${(e as Error).message}`));
+      }
       else if (ev.event === 'call.received') await this.onCall(ev.session, ev.payload);
     } catch (e) {
       this.log.error(`${ev.event}: ${(e as Error).message}`);
@@ -50,6 +54,7 @@ export class WebhooksController {
     const status = ACK_STATUS[Number(p?.ack)];
     const id = String(p?.id ?? '');
     if (!status || !id) return;
+    await this.inbox.ack(id, status).catch(() => undefined);
     const short = id.split('_').pop() ?? id;
     const rows = await this.db.query<{ id: number; status: string; campaign_id: number | null }>(
       `select id, status, campaign_id from messages where waha_id = $1 or waha_id like '%' || $2 limit 5`, [id, `_${short}`]);
@@ -95,7 +100,7 @@ export class WebhooksController {
     await this.db.event('call', `${video ? 'Video call' : 'Call'} from ${maskPhone(phone) || 'hidden number'} on "${n.label}" — ${what}`, action === 'failed' ? 'warn' : 'info');
   }
 
-  /** Incoming message: handle STOP / UNSUBSCRIBE opt-outs. Nothing else is stored. */
+  /** Incoming message: handle STOP / UNSUBSCRIBE opt-outs (the message itself goes to the Inbox). */
   private async onMessage(session: string, p: any) {
     if (!p || p.fromMe) return;
     const from = String(p.from ?? '');
