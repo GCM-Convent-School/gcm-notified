@@ -25,6 +25,7 @@ export class NumbersService implements OnApplicationBootstrap {
   private readonly log = new Logger('Numbers');
   private pendingDisconnect = new Map<number, NodeJS.Timeout>();
   private blipSince = new Map<number, number>();   // when a WORKING number dropped (for "reconnected after Ns")
+  private dropEvent = new Map<number, string>();   // the Activity entry written at the drop, updated with the outcome
   /** Group refreshes are heavy for WAHA: never run two at once, for any number. */
   private refreshing: number | null = null;
   private detecting = new Set<number>();
@@ -310,17 +311,27 @@ export class NumbersService implements OnApplicationBootstrap {
     await this.db.query('update wa_numbers set status=$2, status_at=now(), phone=$3, push_name=coalesce($4, push_name) where id=$1', [n.id, status, phone, me?.pushName ?? null]);
     // WhatsApp drops and restores the linked-device connection several times a day. A drop that recovers within
     // 2 minutes is logged once, quietly; only a real outage (still down after 2 minutes) is a warning.
+    // The drop is written at once (so a restart inside the 2 minutes still leaves a record) and that one entry is
+    // then rewritten with the outcome, so a blip stays a single line.
     const blip = this.pendingDisconnect.has(n.id);
+    const evId = this.dropEvent.get(n.id);
     if (status === 'WORKING' && blip) {
       const secs = Math.max(1, Math.round((Date.now() - (this.blipSince.get(n.id) ?? Date.now())) / 1000));
-      await this.db.event('status', `"${n.label}" reconnected after a short drop (${secs}s)`);
-    } else if (!(n.status === 'WORKING' && status !== 'WORKING') && !blip) {
+      const newPhone = phone !== n.phone && phone ? ` — now linked to ${maskPhone(phone)}` : '';
+      await this.setEvent(evId, newPhone ? 'warn' : 'info', `"${n.label}" reconnected after a short drop (${secs}s)${newPhone}`);
+    } else if (blip) {
+      await this.setEvent(evId, 'info', `"${n.label}" WORKING → ${status} — checking again in 2 minutes`);
+    } else if (n.status === 'WORKING' && status !== 'WORKING') {
+      const [ev] = await this.db.query<{ id: string }>(`insert into events(level, kind, message) values ('info','status',$1) returning id`,
+        [`"${n.label}" WORKING → ${status} — checking again in 2 minutes`]);
+      if (ev) this.dropEvent.set(n.id, ev.id);
+    } else {
       await this.db.event('status', `"${n.label}" ${n.status} → ${status}`, status === 'WORKING' ? 'info' : 'warn');
     }
 
     if (status === 'WORKING') {
       const t = this.pendingDisconnect.get(n.id);
-      if (t) { clearTimeout(t); this.pendingDisconnect.delete(n.id); this.blipSince.delete(n.id); }
+      if (t) { clearTimeout(t); this.pendingDisconnect.delete(n.id); this.blipSince.delete(n.id); this.dropEvent.delete(n.id); }
       // Freshly linked: give WhatsApp a moment to sync chat history, then read the warm-up details
       if (n.warmup_source === 'pending') {
         setTimeout(() => this.detect(n.id, true).catch((e) => this.log.warn(`Auto-detect for "${n.label}" failed: ${e.message}`)), 45_000);
@@ -335,15 +346,23 @@ export class NumbersService implements OnApplicationBootstrap {
         this.pendingDisconnect.set(n.id, setTimeout(async () => {
           this.pendingDisconnect.delete(n.id);
           this.blipSince.delete(n.id);
+          const ev = this.dropEvent.get(n.id);
+          this.dropEvent.delete(n.id);
           const cur = await this.db.one<NumberRow>('select * from wa_numbers where id=$1', [n.id]);
           if (cur && cur.status !== 'WORKING') {
-            await this.db.event('status', `"${n.label}" WORKING → ${cur.status} (still down after 2 minutes)`, 'warn');
+            await this.setEvent(ev, 'warn', `"${n.label}" WORKING → ${cur.status} (still down after 2 minutes)`);
             await this.alerts.send(`disconnect:${n.id}`, `Number disconnected: ${n.label}`,
               `WhatsApp number "${n.label}" (${maskPhone(cur.phone)}) is ${cur.status} since ${cur.status_at.toISOString()}. Sending from this number is on hold. Open GCM Notified → Numbers to reconnect.`, n.id);
           }
         }, 120_000));
       }
     }
+  }
+
+  /** Rewrites the entry written when the number dropped; writes a new one if there is none (e.g. after a restart). */
+  private async setEvent(id: string | undefined, level: 'info' | 'warn', message: string) {
+    const done = id ? await this.db.query('update events set level=$2, message=$3 where id=$1 returning id', [id, level, message]) : [];
+    if (!done.length) await this.db.event('status', message, level);
   }
 
   private async refreshOne(n: { session: string }) {

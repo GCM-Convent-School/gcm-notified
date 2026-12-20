@@ -11,9 +11,11 @@ export function MetaTab() {
   const [busy, setBusy] = useState('');
   const [tested, setTested] = useState<{ number: string; name: string; quality: string; limit: string | null } | null>(null);
   useEffect(() => { loadMeta().catch((e) => toast((e as Error).message, 'error')); }, []);
+  // Choosing a sender changes only the phone number ID: keep any unsaved edits in the other fields
+  useEffect(() => { if (meta) setForm((f) => ({ ...f, phoneNumberId: meta.config.phoneNumberId })); }, [meta?.config.phoneNumberId]);
   useEffect(() => {
-    if (meta) setForm((f) => ({ ...f, phoneNumberId: meta.config.phoneNumberId, wabaId: meta.config.wabaId, apiVersion: meta.config.apiVersion, perSecond: meta.config.perSecond }));
-  }, [meta?.config.phoneNumberId, meta?.config.wabaId, meta?.config.apiVersion, meta?.config.perSecond]);
+    if (meta) setForm((f) => ({ ...f, wabaId: meta.config.wabaId, apiVersion: meta.config.apiVersion, perSecond: meta.config.perSecond }));
+  }, [meta?.config.wabaId, meta?.config.apiVersion, meta?.config.perSecond]);
   if (!meta) return <Card title="Meta Cloud API"><p className="text-sm text-slate-500">Loading…</p></Card>;
   const c = meta.config;
 
@@ -36,9 +38,9 @@ export function MetaTab() {
     act(`submit-${t.name}`, async () => { const templates = await api.post<MetaTemplate[]>(`/meta/templates/${t.name}/submit`); setMetaCache({ templates }); return templates; },
       () => `"${t.name}" sent to Meta for approval — usually reviewed within minutes to a day`);
   };
-  const setNumbers = (numbers: MetaNumber[]) => setMetaCache({ config: { ...c, numbers, phoneNumberId: numbers.find((n) => n.sends)?.phone_number_id ?? c.phoneNumberId } });
-  const findNumbers = () => act('numbers', async () => { const n = await api.post<MetaNumber[]>('/meta/numbers/refresh'); setNumbers(n); return n; }, (n) => `${n.length} number${n.length === 1 ? '' : 's'} in this WhatsApp account`);
-  const makeSender = (n: MetaNumber) => act(`sender-${n.phone_number_id}`, async () => { const r = await api.put<MetaNumber[]>('/meta/numbers/sender', { phoneNumberId: n.phone_number_id }); setNumbers(r); return r; },
+  // Re-read the whole config afterwards (not a copy from before the request): the sender, "ready" and engines may have changed
+  const findNumbers = () => act('numbers', async () => { const n = await api.post<MetaNumber[]>('/meta/numbers/refresh'); await loadMeta(); return n; }, (n) => `${n.filter((x) => x.seen_in_account).length} number${n.filter((x) => x.seen_in_account).length === 1 ? '' : 's'} in this WhatsApp account`);
+  const makeSender = (n: MetaNumber) => act(`sender-${n.phone_number_id}`, async () => { const r = await api.put<MetaNumber[]>('/meta/numbers/sender', { phoneNumberId: n.phone_number_id }); await loadMeta(); return r; },
     () => `Notifications now go from ${n.display_phone ?? n.phone_number_id}`);
   const copy = (text: string, what: string) => navigator.clipboard.writeText(text).then(() => toast(`${what} copied`));
   const set = (k: keyof typeof form, v: string | number) => setForm({ ...form, [k]: v });
@@ -87,8 +89,12 @@ export function MetaTab() {
                   <div className="text-sm font-medium text-slate-900">{n.display_phone ?? 'Unknown number'} {n.verified_name && <span className="font-normal text-slate-500">· {n.verified_name}</span>}</div>
                   <div className="font-mono text-[11px] text-slate-400">ID {n.phone_number_id}</div>
                   {n.test_number && <div className="text-xs text-amber-700">Meta test number — can only message the up to 5 numbers verified under API Setup → To. Replies to it still reach the Inbox.</div>}
-                  {!n.seen_in_account && <div className="text-xs text-red-600">No longer in this WhatsApp account</div>}
-                  {n.name_status && !['APPROVED', 'AVAILABLE_WITHOUT_REVIEW', 'NONE'].includes(n.name_status) && <div className="text-xs text-amber-700">Display name: {n.name_status.toLowerCase().replace(/_/g, ' ')}</div>}
+                  {!n.seen_in_account && <div className="text-xs text-red-600">Not found in this WhatsApp account — it can't send notifications. ↻ Find numbers checks again.</div>}
+                  {n.name_status && !['APPROVED', 'AVAILABLE_WITHOUT_REVIEW', 'NONE'].includes(n.name_status) && <div className="text-xs text-amber-700">
+                    {n.name_status === 'PENDING_REVIEW' ? 'Display name is being reviewed by Meta.'
+                      : n.name_status === 'DECLINED' ? 'Meta declined this display name. If you have asked for a new name, it may still be in review — WhatsApp Manager → Phone numbers shows it.'
+                      : `Display name: ${n.name_status.toLowerCase().replace(/_/g, ' ')}`}
+                  </div>}
                 </div>
                 {n.quality && <Badge tone={n.quality === 'GREEN' ? 'green' : n.quality === 'YELLOW' ? 'amber' : n.quality === 'RED' ? 'red' : 'slate'}>quality {n.quality.toLowerCase()}</Badge>}
                 {n.status && <Badge tone={n.status === 'CONNECTED' ? 'green' : 'slate'}>{n.status.toLowerCase()}</Badge>}

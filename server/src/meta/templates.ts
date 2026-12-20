@@ -25,11 +25,12 @@ export interface TemplateDef {
 
 const MARKS_PARAMS: Param[] = [
   { expr: '{{student_name}}', example: 'Aarav Sharma' },
-  { expr: '{{#if section}}{{section}}{{else}}{{class}}{{/if}}', example: '5TH A', fallback: 'class' },
-  { expr: '{{period}}', example: 'Marks added on 12 Dec 2026', fallback: 'Latest marks' },
-  { expr: '{{marks}}', example: 'Maths Unit Test (10 Dec): 18/20; Science Unit Test (11 Dec): 15/20', max: 700 },
+  // The body reads "…, class {{2}}.", so the fallback must read well after the word "class"
+  { expr: '{{#if section}}{{section}}{{else}}{{class}}{{/if}}', example: '5TH A', fallback: 'not on record', max: 40 },
+  { expr: '{{period}}', example: 'Marks added on 12 Dec 2026', fallback: 'Latest marks', max: 80 },
+  { expr: '{{marks}}', example: 'Maths Unit Test (10 Dec): 18/20; Science Unit Test (11 Dec): 15/20', max: 600 },
   { expr: '{{total}} / {{max}} ({{percent}}%)', example: '33 / 40 (82.5%)' },
-  { expr: '{{rank_line}}', example: 'Class rank: 3 of 32 in 5TH A', fallback: 'Class rank is shared once the whole class has been marked.' },
+  { expr: '{{rank_line}}', example: 'Class rank: 3 of 32 in 5TH A', fallback: 'Class rank is shared once the whole class has been marked.', max: 160 },
 ];
 
 export const TEMPLATES: Record<string, TemplateDef> = {
@@ -56,7 +57,7 @@ export const TEMPLATES: Record<string, TemplateDef> = {
     params: [
       { expr: '{{amount}}', example: '₹6,000' },
       { expr: '{{student_name}}', example: 'Aarav Sharma' },
-      { expr: '{{class}}', example: '5TH', fallback: 'class' },
+      { expr: '{{class}}', example: '5TH', fallback: 'not on record', max: 40 },
       { expr: '{{fee_list}}', example: 'Tuition fee Term 2: ₹4,500; Transport fee Dec: ₹1,500', max: 600 },
       { expr: '{{due_date}}', example: '10 Dec 2026', fallback: 'as per the fee schedule' },
     ],
@@ -67,7 +68,7 @@ export const TEMPLATES: Record<string, TemplateDef> = {
     name: 'gcm_birthday_wish', language: 'en', category: 'UTILITY',
     body: 'Dear Parent,\n\nAs per the school record, today is the birthday of {{1}}, class {{2}}. The class teacher and the school send their best wishes for good health and a long, happy life.\n\nThis is an automated message from the school office.',
     footer: 'GCM Convent School',
-    params: [{ expr: '{{student_name}}', example: 'Aarav Sharma' }, { expr: '{{#if section}}{{section}}{{else}}{{class}}{{/if}}', example: '5TH A', fallback: 'class' }],
+    params: [{ expr: '{{student_name}}', example: 'Aarav Sharma' }, { expr: '{{#if section}}{{section}}{{else}}{{class}}{{/if}}', example: '5TH A', fallback: 'not on record', max: 40 }],
     note: 'Submitted as UTILITY with factual wording. Meta often counts any birthday greeting as MARKETING — if it is rejected or re-classified, keep birthdays on WAHA.',
   },
   // Inbox: after 24 hours only a template can reach a parent. This one answers what they asked.
@@ -75,7 +76,7 @@ export const TEMPLATES: Record<string, TemplateDef> = {
     name: 'gcm_reply_followup', language: 'en', category: 'UTILITY',
     body: 'Dear Parent,\n\nThis is the school office replying to your recent WhatsApp message.\n\n{{1}}\n\nYou can reply to this message if you have any further question.',
     footer: 'GCM Convent School',
-    params: [{ expr: '{{reply}}', example: 'The fee receipt for Term 2 is ready. Please collect it from the accounts office between 9 am and 1 pm.', max: 900 }],
+    params: [{ expr: '{{reply}}', example: 'The fee receipt for Term 2 is ready. Please collect it from the accounts office between 9 am and 1 pm.', max: 876 }],   // 1024 minus the fixed text
     note: 'For the Inbox: answering a parent more than 24 hours after they wrote.',
   },
 };
@@ -96,9 +97,24 @@ export function cleanParam(raw: string, fallback = '-', max = 300): string {
   return s.length > max ? `${s.slice(0, max - 1).trimEnd()}…` : s;
 }
 
+/** Meta refuses a template message whose filled-in body is longer than this (error 132005). The footer is separate. */
+export const MAX_BODY = 1024;
+
+/** Length of the body once its {{n}} slots are filled, counted the way Meta counts (characters, not bytes). */
+export function filledLength(body: string, params: string[]): number {
+  return [...body.replace(/{{\s*(\d+)\s*}}/g, (_, n) => params[Number(n) - 1] ?? '')].length;
+}
+
 /** The parameter values for one recipient, from the same variables the WAHA message uses. */
 export function fillParams(def: TemplateDef, vars: Record<string, unknown>): string[] {
-  return def.params.map((p) => cleanParam(renderMessage(p.expr, vars), p.fallback, p.max));
+  const out = def.params.map((p) => cleanParam(renderMessage(p.expr, vars), p.fallback, p.max));
+  // Too long for Meta: shorten the long list (marks, fee items) rather than have the whole message refused
+  const over = filledLength(def.body, out) - MAX_BODY;
+  if (over > 0) {
+    const i = def.params.reduce((best, p, j) => (p.max && (best < 0 || p.max > (def.params[best].max ?? 0)) ? j : best), -1);
+    if (i >= 0) out[i] = cleanParam(out[i], def.params[i].fallback, Math.max(20, [...out[i]].length - over));
+  }
+  return out;
 }
 
 /** What the parent will read — kept on the message so reports and previews show the real text. */

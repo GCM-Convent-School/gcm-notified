@@ -14,7 +14,7 @@ import { effectiveCap } from '../numbers/warmup';
 import { normalizePhone, toChatId } from '../common/phone';
 import { ApiMediaService, ImageInput, MAX_CAPTION, MAX_IMAGE_BYTES } from './api-media';
 import { MetaService } from '../meta/meta.service';
-import { cleanParam } from '../meta/templates';
+import { cleanParam, filledLength, MAX_BODY } from '../meta/templates';
 
 const hash = (key: string) => createHash('sha256').update(key).digest('hex');
 const fail = (status: number, error: string, message: string) => new HttpException({ error, message }, status);
@@ -250,6 +250,8 @@ export class ApiService {
       throw fail(404, 'template_not_approved', `No approved template "${name}"${lang ? ` in "${lang}"` : ''}. GET /api/v1/templates lists the ones you can send.`);
     }
     const params = templateParams(b?.params, t.params);
+    const over = t.body ? filledLength(t.body, params) - MAX_BODY : 0;
+    if (over > 0) throw fail(400, 'invalid_params', `With these values the message is ${over} character${over === 1 ? '' : 's'} longer than WhatsApp allows for a template (${MAX_BODY}) — shorten "params"`);
     const phone = normalizePhone(b?.phone ?? b?.mobile ?? b?.to);
     if (!phone) throw fail(400, 'invalid_phone', '"phone" (or "mobile") must be a valid mobile number, e.g. 9876543210 or +919876543210');
     const rawRef = b?.ref ?? b?.client_ref;

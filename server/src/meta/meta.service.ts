@@ -274,9 +274,13 @@ export class MetaService implements OnModuleDestroy {
     const c = await this.cfg();
     if (!this.ready(c)) throw new BadRequestException(`${USE_LABEL[use]} is set to the Meta Cloud API, but Meta is not set up (Settings → Meta Cloud API)`);
     const def = TEMPLATES[TEMPLATE_FOR[use]];
-    const row = await this.db.one<{ status: string }>('select status from meta_templates where name=$1 and language=$2', [def.name, def.language]);
+    const row = await this.db.one<{ status: string; param_count: number | null }>('select status, param_count from meta_templates where name=$1 and language=$2', [def.name, def.language]);
     if (row?.status !== 'APPROVED') {
       throw new BadRequestException(`${USE_LABEL[use]} is set to the Meta Cloud API, but its template "${def.name}" is ${row ? row.status.toLowerCase() : 'not submitted'} — it must be approved by Meta first`);
+    }
+    // Meta approved an older wording with a different number of slots: every message would be refused (error 132000)
+    if (row.param_count !== null && row.param_count !== def.params.length) {
+      throw new BadRequestException(`${USE_LABEL[use]}: Meta approved an older version of "${def.name}" with ${row.param_count} value${row.param_count === 1 ? '' : 's'}, but this version fills ${def.params.length}. Keep it on WAHA, or delete the template in WhatsApp Manager and submit it again.`);
     }
   }
 
@@ -450,9 +454,11 @@ export class MetaService implements OnModuleDestroy {
         if (ch.field !== 'messages') continue;
         const to = v.metadata?.phone_number_id ? String(v.metadata.phone_number_id) : null;
         if (to) {
-          await this.db.query(`insert into meta_numbers(phone_number_id, display_phone) values ($1,$2)
+          // Remembered for labels only: a number becomes a possible sender only once "Find numbers" sees it in this account
+          const shown = v.metadata.display_phone_number ? `+${String(v.metadata.display_phone_number).replace(/^\+/, '')}` : null;
+          await this.db.query(`insert into meta_numbers(phone_number_id, display_phone, seen_in_account, test_number) values ($1,$2,false,$3)
                                on conflict (phone_number_id) do update set display_phone=coalesce(meta_numbers.display_phone, excluded.display_phone)`,
-            [to, v.metadata.display_phone_number ? `+${String(v.metadata.display_phone_number).replace(/^\+/, '')}` : null]).catch(() => undefined);
+            [to, shown, !!shown && /^\+?1[\s-]?555/.test(shown)]).catch(() => undefined);
         }
         for (const st of v.statuses ?? []) await this.onStatus(st);
         for (const msg of v.messages ?? []) {

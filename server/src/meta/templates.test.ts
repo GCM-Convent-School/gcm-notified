@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { cleanParam, createPayload, fillParams, previewText, TEMPLATE_FOR, TEMPLATES, USES } from './templates';
+import { cleanParam, createPayload, fillParams, previewText, TEMPLATE_FOR, TEMPLATES, USES, filledLength, MAX_BODY } from './templates';
 
 test('parameters become one clean line, never empty', () => {
   assert.equal(cleanParam('• Maths (10 Dec): 18/20\n• Science (11 Dec): 15/20'), 'Maths (10 Dec): 18/20; Science (11 Dec): 15/20');
@@ -54,4 +54,40 @@ test('no two {{slots}} sit next to each other: real words between every pair (Me
     const between = def.body.split(/{{\d+}}/).slice(1, -1);
     for (const gap of between) assert.match(gap, /[A-Za-z]{2,}/, `${def.name}: "${gap}" between two slots`);
   }
+});
+
+test('a filled template never goes over Meta\'s 1024-character body limit: the long list is shortened instead', () => {
+  const long = Array.from({ length: 40 }, (_, i) => `• Subject number ${i + 1} Unit Test (10 Dec): 18/20`).join('\n');
+  for (const name of ['gcm_marks_update', 'gcm_marks_weekly', 'gcm_marks_summary']) {
+    const def = TEMPLATES[name];
+    const params = fillParams(def, {
+      student_name: 'Aarav Pratap Singh Sandhu', section: '10TH A', class: '10TH', period: 'Marks added 4 Dec 2026 – 17 Dec 2026',
+      marks: long, total: '368', max: '480', percent: '76.7', rank_line: 'x'.repeat(400),
+    });
+    assert.ok(filledLength(def.body, params) <= MAX_BODY, `${name}: ${filledLength(def.body, params)}`);
+    assert.ok(params[3].endsWith('…') && params[3].length > 300, `${name}: marks kept as long as fits`);
+    assert.ok(params[5].length <= 160, `${name}: remark capped`);
+  }
+  const fee = TEMPLATES.gcm_fee_reminder;
+  const fp = fillParams(fee, { amount: '₹6,000', student_name: 'Aarav', class: '5TH', fee_list: 'Tuition ₹100; '.repeat(200), due_date: '10 Dec 2026' });
+  assert.ok(filledLength(fee.body, fp) <= MAX_BODY);
+});
+
+test('every template fits within 1024 characters even when each slot is filled to its maximum', () => {
+  for (const def of Object.values(TEMPLATES)) {
+    const full = def.params.map((p) => 'x'.repeat(p.max ?? 60));
+    if (def.params.every((p) => p.max)) assert.ok(filledLength(def.body, full) <= MAX_BODY, `${def.name}: ${filledLength(def.body, full)}`);
+  }
+  assert.equal(filledLength(TEMPLATES.gcm_reply_followup.body, ['x'.repeat(876)]), MAX_BODY);
+});
+
+test('a student with no class on record reads "class not on record", never "class class"', () => {
+  const vars = { student_name: 'Aarav Sharma', section: '', class: '', period: '', marks: '• Maths: 18/20', total: '18', max: '20', percent: '90', rank_line: '' };
+  for (const name of ['gcm_marks_update', 'gcm_birthday_wish']) {
+    const text = previewText(TEMPLATES[name], fillParams(TEMPLATES[name], vars));
+    assert.ok(text.includes('Aarav Sharma, class not on record.'), name);
+    assert.ok(!/class class/.test(text), name);
+  }
+  const fee = TEMPLATES.gcm_fee_reminder;
+  assert.ok(previewText(fee, fillParams(fee, { amount: '₹1', student_name: 'Aarav', class: '', fee_list: 'Tuition', due_date: '' })).includes('Aarav, class not on record.'));
 });

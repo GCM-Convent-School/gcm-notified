@@ -12,6 +12,7 @@ import { AlertsService } from '../alerts/alerts.service';
 import { mediaDir, MediaRow } from '../media/media.controller';
 import { maskPhone, phoneFromChatId } from '../common/phone';
 import { templateParams, fillTemplate } from '../api/public-api';
+import { filledLength, MAX_BODY } from '../meta/templates';
 import { chooseAutoReply, fromMeta, fromWaha, Incoming, Kind, metaWindowOpen, preview } from './inbox';
 
 const MAX_MEDIA = 16 * 1024 * 1024;
@@ -212,6 +213,8 @@ export class InboxService implements OnModuleInit {
     if (!t) throw new BadRequestException(`"${b.name}" is not an approved template`);
     let params: string[];
     try { params = templateParams(b.params, t.params); } catch (e: any) { throw new BadRequestException(e.getResponse?.().message ?? e.message); }
+    const over = t.body ? filledLength(t.body, params) - MAX_BODY : 0;
+    if (over > 0) throw new BadRequestException(`Too long for a WhatsApp template by ${over} character${over === 1 ? '' : 's'} — shorten the reply`);
     const waId = await this.meta.sendNow(c.phone, {
       type: 'template', template: { name: t.name, language: { code: t.language }, components: params.length ? [{ type: 'body', parameters: params.map((text) => ({ type: 'text', text })) }] : [] },
     }, c.meta_phone_id);

@@ -6,10 +6,25 @@ import Dashboard from './pages/Dashboard';
 
 // Every page except the dashboard loads when it is first opened, so the first visit downloads far less.
 // If the app was redeployed while this tab was open, the old page files are gone: reload once to get the new ones.
-const page = <T extends ComponentType<any>>(load: () => Promise<{ default: T }>) => lazy(() => load().catch((e) => {
-  if (!sessionStorage.getItem('reloaded-for-update')) { sessionStorage.setItem('reloaded-for-update', '1'); location.reload(); }
-  throw e;
-}));
+// A page that still cannot load (e.g. no connection) shows a Reload link instead of blanking the whole app.
+const page = <T extends ComponentType<any>>(load: () => Promise<{ default: T }>) => lazy(async () => {
+  try {
+    const m = await load();
+    sessionStorage.removeItem('reloaded-for-update');
+    return m;
+  } catch {
+    if (!sessionStorage.getItem('reloaded-for-update')) { sessionStorage.setItem('reloaded-for-update', '1'); location.reload(); }
+    return { default: PageFailed as unknown as T };
+  }
+});
+function PageFailed() {
+  return (
+    <p className="py-10 text-center text-sm text-slate-500">
+      This page could not load — the connection may have dropped.{' '}
+      <button className="font-medium text-brand-700 underline" onClick={() => location.reload()}>Reload</button>
+    </p>
+  );
+}
 const Numbers = page(() => import('./pages/Numbers'));
 const Contacts = page(() => import('./pages/Contacts'));
 const Campaigns = page(() => import('./pages/Campaigns'));
