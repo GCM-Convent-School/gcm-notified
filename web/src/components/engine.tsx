@@ -3,13 +3,13 @@ import { Link } from 'react-router-dom';
 import { api } from '../api';
 import { Badge, useToast } from './ui';
 
-export type Use = 'marks_daily' | 'marks_weekly' | 'marks_manual' | 'fees' | 'birthday';
+export type Use = 'marks_daily' | 'marks_weekly' | 'marks_batch' | 'marks_manual' | 'fees' | 'birthday';
 export type Engine = 'waha' | 'meta';
 export const USE_LABEL: Record<Use, string> = {
-  marks_daily: '📊 Daily Marks Report', marks_weekly: '🗓 Weekly Marks Report', marks_manual: '📝 Marks (manual)', fees: '💰 Fee reminders (scheduled & manual)', birthday: '🎂 Birthday wishes',
+  marks_daily: '📊 Daily Marks Report', marks_weekly: '🗓 Weekly Marks Report', marks_batch: '🧩 Batch marks summaries', marks_manual: '📝 Marks (manual)', fees: '💰 Fee reminders (scheduled & manual)', birthday: '🎂 Birthday wishes',
 };
 export const TEMPLATE_FOR: Record<Use, string> = {
-  marks_daily: 'gcm_marks_update', marks_manual: 'gcm_marks_update', marks_weekly: 'gcm_marks_weekly', fees: 'gcm_fee_reminder', birthday: 'gcm_birthday_wish',
+  marks_daily: 'gcm_marks_update', marks_manual: 'gcm_marks_update', marks_weekly: 'gcm_marks_weekly', marks_batch: 'gcm_marks_summary', fees: 'gcm_fee_reminder', birthday: 'gcm_birthday_wish',
 };
 
 export interface MetaConfig {

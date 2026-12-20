@@ -7,6 +7,7 @@ import { SCHOOL_LABEL } from '../components/rules';
 import { ListPicker } from './CampaignEditor';
 import type { GroupNode } from './Contacts';
 import { DailyMarksReport, MarksPick, MarksPicker, WeeklyMarksReport } from './MarksReport';
+import { BatchSchedules } from './BatchSchedules';
 import { EnginesCard, EngineSwitch, useMeta } from '../components/engine';
 import { FeesReminders } from './FeesReport';
 import { BirthdayManual, BirthdayWishes } from './Birthdays';
@@ -68,7 +69,7 @@ export default function OneClick() {
               <button key={k} onClick={() => setParams({ kind, tab: k })} className={`rounded-lg px-4 py-1.5 ${tab === k ? 'bg-white font-semibold text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'}`}>{l}</button>))}
           </div>
           {tab === 'auto'
-            ? (kind === 'marks' ? <><DailyMarksReport /><WeeklyMarksReport /></> : kind === 'fees' ? <FeesReminders /> : <BirthdayWishes />)
+            ? (kind === 'marks' ? <><DailyMarksReport /><WeeklyMarksReport /><BatchSchedules /></> : kind === 'fees' ? <FeesReminders /> : <BirthdayWishes />)
             : kind === 'birthday' ? <BirthdayManual /> : <Flow key={kind} kind={kind} />}
           <History kind={kind} />
         </div>
