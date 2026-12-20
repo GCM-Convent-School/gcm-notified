@@ -5,10 +5,10 @@ import { renderMessage } from '../campaigns/render';
 // Settings → Meta Cloud API, and once Meta approves it the notification can switch to the Meta engine.
 // Text stays factual and about the parent's own child (no offers, no promotion) so marks and fees qualify as UTILITY.
 
-export type Use = 'marks_daily' | 'marks_weekly' | 'marks_batch' | 'marks_manual' | 'fees' | 'birthday';
-export const USES: Use[] = ['marks_daily', 'marks_weekly', 'marks_batch', 'marks_manual', 'fees', 'birthday'];
+export type Use = 'marks_batch' | 'marks_manual' | 'fees' | 'birthday';
+export const USES: Use[] = ['marks_batch', 'marks_manual', 'fees', 'birthday'];
 export const USE_LABEL: Record<Use, string> = {
-  marks_daily: 'Daily Marks Report', marks_weekly: 'Weekly Marks Report', marks_batch: 'Batch marks summaries', marks_manual: 'Marks (manual)', fees: 'Fee reminders', birthday: 'Birthday wishes',
+  marks_batch: 'Marks summaries (batch schedules)', marks_manual: 'Marks (manual)', fees: 'Fee reminders', birthday: 'Birthday wishes',
 };
 
 export interface Param {
@@ -20,35 +20,32 @@ export interface Param {
 export interface TemplateDef {
   name: string; language: string; category: 'UTILITY' | 'MARKETING';
   body: string; footer?: string; params: Param[];
+  /** A link button whose last part is filled per message: `${PUBLIC_URL}${path}<value>` (Meta allows the variable only at the end). */
+  button?: { text: string; path: string; param: Param };
   note?: string;
 }
 
-const MARKS_PARAMS: Param[] = [
-  { expr: '{{student_name}}', example: 'Aarav Sharma' },
-  // The body reads "…, class {{2}}.", so the fallback must read well after the word "class"
-  { expr: '{{#if section}}{{section}}{{else}}{{class}}{{/if}}', example: '5TH A', fallback: 'not on record', max: 40 },
-  { expr: '{{period}}', example: 'Marks added on 12 Dec 2026', fallback: 'Latest marks', max: 80 },
-  { expr: '{{marks}}', example: 'Maths Unit Test (10 Dec): 18/20; Science Unit Test (11 Dec): 15/20', max: 600 },
-  { expr: '{{total}} / {{max}} ({{percent}}%)', example: '33 / 40 (82.5%)' },
-  { expr: '{{rank_line}}', example: 'Class rank: 3 of 32 in 5TH A', fallback: 'Class rank is shared once the whole class has been marked.', max: 160 },
-];
+/** The dashboard's public address (PUBLIC_URL): link buttons point here. */
+export const publicBase = () => (process.env.PUBLIC_URL || 'http://localhost:3000').replace(/\/$/, '');
 
 export const TEMPLATES: Record<string, TemplateDef> = {
-  gcm_marks_update: {
-    name: 'gcm_marks_update', language: 'en', category: 'UTILITY',
-    body: 'Dear Parent,\n\nThis is an academic update from the school for {{1}}, class {{2}}.\n\nUpdate: {{3}}\nMarks: {{4}}\nTotal: {{5}}\nRemarks: {{6}}\n\nPlease contact the class teacher if you have any question about these marks.',
-    footer: 'GCM Convent School', params: MARKS_PARAMS,
-  },
-  gcm_marks_weekly: {
-    name: 'gcm_marks_weekly', language: 'en', category: 'UTILITY',
-    body: 'Dear Parent,\n\nThis is the weekly academic summary from the school for {{1}}, class {{2}}.\n\nWeek: {{3}}\nMarks: {{4}}\nTotal this week: {{5}}\nRemarks: {{6}}\n\nPlease contact the class teacher if you have any question about these marks.',
-    footer: 'GCM Convent School', params: MARKS_PARAMS.map((p, i) => (i === 2 ? { ...p, example: '7 Dec 2026 – 13 Dec 2026', fallback: 'this week' } : p)),
-  },
-  // Batch schedules run weekly, every N days or monthly, so the wording names no period length
-  gcm_marks_summary: {
-    name: 'gcm_marks_summary', language: 'en', category: 'UTILITY',
-    body: 'Dear Parent,\n\nThis is the marks summary from the school for {{1}}, class {{2}}.\n\nPeriod: {{3}}\nMarks: {{4}}\nTotal: {{5}}\nRemarks: {{6}}\n\nPlease contact the class teacher if you have any question about these marks.',
-    footer: 'GCM Convent School', params: MARKS_PARAMS.map((p, i) => (i === 2 ? { ...p, example: '4 Dec 2026 – 17 Dec 2026', fallback: 'since the last summary' } : p)),
+  // Batch summaries and manual marks: subject-wise marks with ranks, the class rank and its movement, the
+  // monthly average, and a button to the child's full score card. Factual and about the parent's own child: UTILITY.
+  gcm_marks_report: {
+    name: 'gcm_marks_report', language: 'en', category: 'UTILITY',
+    body: 'Dear Parent,\n\nThis is the marks report from the school for {{1}}, class {{2}}.\n\nPeriod: {{3}}\nSubject-wise marks: {{4}}\nTotal: {{5}}\nClass standing: {{6}}\nMonthly average: {{7}}\n\nTap "View score card" below for the full report card. Please contact the class teacher if you have any question about these marks.',
+    footer: 'GCM Convent School',
+    params: [
+      { expr: '{{student_name}}', example: 'Aarav Sharma' },
+      // The body reads "…, class {{2}}.", so the fallback must read well after the word "class"
+      { expr: '{{#if section}}{{section}}{{else}}{{class}}{{/if}}', example: '5TH A', fallback: 'not on record', max: 40 },
+      { expr: '{{period}}', example: '7 Dec 2026 – 13 Dec 2026', fallback: 'latest marks', max: 80 },
+      { expr: '{{marks}}', example: 'Maths – Weekly Test (10 Dec): 18/20 (90%), rank 3 of 32; Science – average 16.5/20 (83%) over 2 tests, rank 5 of 32', max: 600 },
+      { expr: '{{total}} / {{max}} ({{percent}}%)', example: '34.5 / 40 (86%)' },
+      { expr: '{{rank_text}}', example: 'rank 4 of 32 in 5TH A, up 2 places since last week (was 6th)', fallback: 'shared once the whole class has been marked', max: 200 },
+      { expr: '{{month_text}}', example: '84% (grade B), up 6% from 78% last month', fallback: 'shown once a few tests have been marked this month', max: 160 },
+    ],
+    button: { text: 'View score card', path: '/s/', param: { expr: '{{scorecard_token}}', example: 'k3Jd8sLq0pXa2mNv7RtY4wZe' } },
   },
   gcm_fee_reminder: {
     name: 'gcm_fee_reminder', language: 'en', category: 'UTILITY',
@@ -82,7 +79,7 @@ export const TEMPLATES: Record<string, TemplateDef> = {
 };
 
 export const TEMPLATE_FOR: Record<Use, string> = {
-  marks_daily: 'gcm_marks_update', marks_manual: 'gcm_marks_update', marks_weekly: 'gcm_marks_weekly', marks_batch: 'gcm_marks_summary', fees: 'gcm_fee_reminder', birthday: 'gcm_birthday_wish',
+  marks_batch: 'gcm_marks_report', marks_manual: 'gcm_marks_report', fees: 'gcm_fee_reminder', birthday: 'gcm_birthday_wish',
 };
 
 /**
@@ -117,19 +114,28 @@ export function fillParams(def: TemplateDef, vars: Record<string, unknown>): str
   return out;
 }
 
-/** What the parent will read — kept on the message so reports and previews show the real text. */
-export function previewText(def: TemplateDef, params: string[]): string {
+/** The per-message end of the link button (e.g. the score card code), or null when the template has none. */
+export function fillButton(def: TemplateDef, vars: Record<string, unknown>): string | null {
+  return def.button ? cleanParam(renderMessage(def.button.param.expr, vars), 'none', 200) : null;
+}
+
+/** What the parent will read — kept on the message so reports and previews show the real text (and the button's link). */
+export function previewText(def: TemplateDef, params: string[], button?: string | null): string {
   const body = def.body.replace(/{{(\d+)}}/g, (_, n) => params[Number(n) - 1] ?? '');
-  return def.footer ? `${body}\n\n${def.footer}` : body;
+  const text = def.footer ? `${body}\n\n${def.footer}` : body;
+  return def.button ? `${text}\n\n🔗 ${def.button.text}: ${publicBase()}${def.button.path}${button ?? ''}` : text;
 }
 
 /** The create-template request Meta expects, with example values for the reviewers. */
-export function createPayload(def: TemplateDef) {
-  return {
-    name: def.name, language: def.language, category: def.category, allow_category_change: false,
-    components: [
-      { type: 'BODY', text: def.body, example: { body_text: [def.params.map((p) => p.example)] } },
-      ...(def.footer ? [{ type: 'FOOTER', text: def.footer }] : []),
-    ],
-  };
+export function createPayload(def: TemplateDef, base = publicBase()) {
+  const components: { type: string; text?: string; example?: { body_text: string[][] }; buttons?: unknown[] }[] = [
+    { type: 'BODY', text: def.body, example: { body_text: [def.params.map((p) => p.example)] } },
+    ...(def.footer ? [{ type: 'FOOTER', text: def.footer }] : []),
+  ];
+  if (def.button) {
+    components.push({ type: 'BUTTONS', buttons: [{
+      type: 'URL', text: def.button.text, url: `${base}${def.button.path}{{1}}`, example: [`${base}${def.button.path}${def.button.param.example}`],
+    }] });
+  }
+  return { name: def.name, language: def.language, category: def.category, allow_category_change: false, components };
 }

@@ -8,11 +8,9 @@ import { CampaignsService } from '../campaigns/campaigns.service';
 import { checkTemplate } from '../campaigns/render';
 import { localDay } from '../campaigns/schedule';
 import type { Use } from '../meta/templates';
-import { testName } from './marks';
+import { frappeNow, testName, weekLabel } from './marks';
 import { MarksService } from './marks.service';
 import { OneClickService } from './oneclick.service';
-import { frappeNow } from './marks-report.service';
-import { weekLabel } from './marks-weekly.service';
 import { batchWindow, cleanRecurrence, describe, dueAction, isHm, nextSlot, nextSlots, periodDays, previousSlot, Recurrence, Timing } from './recurrence';
 
 export const BATCH_TEMPLATE = `Dear Parent,
@@ -23,8 +21,24 @@ Marks summary of *{{student_name}}* ({{section}}) — {{period}}:
 
 *Total: {{total}} / {{max}} ({{percent}}%)*
 {{rank_line}}
+{{monthly_line}}
+
+📄 Full score card: {{scorecard_link}}
 
 — GCM Convent School`;
+
+/** The default before subject-wise marks and the score card: a batch still on it gets the new one. */
+const OLD_BATCH_TEMPLATE = `Dear Parent,
+
+Marks summary of *{{student_name}}* ({{section}}) — {{period}}:
+
+{{marks}}
+
+*Total: {{total}} / {{max}} ({{percent}}%)*
+{{rank_line}}
+
+— GCM Convent School`;
+const current = (t: string) => (t.trim() === OLD_BATCH_TEMPLATE ? BATCH_TEMPLATE : t);
 
 export interface ScheduleRow {
   id: number; kind: string; name: string; group_ids: number[]; recurrence: Recurrence; send_time: string; skip_holidays: boolean;
@@ -89,13 +103,20 @@ export class SchedulesService implements OnApplicationBootstrap {
       schedules: rows.map((s) => ({
         id: s.id, kind: s.kind, name: s.name, groupIds: s.group_ids,
         classes: s.group_ids.map((id) => labels.get(id) ?? `#${id} (removed)`),
-        recurrence: s.recurrence, time: s.send_time, skipHolidays: s.skip_holidays, enabled: s.enabled, template: s.template,
+        recurrence: s.recurrence, time: s.send_time, skipHolidays: s.skip_holidays, enabled: s.enabled, template: current(s.template),
         description: describe(timing(s)), running: this.running.has(s.id),
         nextRuns: s.enabled && s.next_run_at ? [s.next_run_at, ...nextSlots(timing(s), s.next_run_at, holidays, 1)] : [],
         lastRun: s.last_run, createdAt: s.created_at,
       })),
       runs,
     };
+  }
+
+  /** For the Special notifications cards: whether any batch is on, and the next run of any of them. */
+  async status() {
+    const on = await this.db.query<{ next_run_at: Date | null }>(`select next_run_at from notification_schedules where kind='marks' and enabled order by next_run_at nulls last`);
+    const next = on.map((s) => s.next_run_at).filter(Boolean) as Date[];
+    return { settings: { enabled: on.length > 0 }, batches: on.length, running: this.running.size > 0, nextRuns: next.slice(0, 1).map((d) => d.toISOString()) };
   }
 
   /** Validates a create / edit. `cur` = the batch being edited. */
@@ -267,7 +288,8 @@ export class SchedulesService implements OnApplicationBootstrap {
     const plans = [...new Set(items.map((r) => r.assessment_plan))];
     const cohort = plans.length ? await this.marks.withDates(await this.marks.resultsOfPlans(plans)) : [];
     const period = weekLabel(since, until);
-    const { students, data } = await this.marks.statements(items, cohort, period, s.group_ids);   // only students of this batch's classes
+    // Only students of this batch's classes; the class rank is compared with the period before this one
+    const { students, data } = await this.marks.statements(items, cohort, period, s.group_ids, { since, until });
     for (const v of data.values()) v.vars.batch = s.name;
     const sections = new Set(students.map((st) => st.section ?? ''));
     const base: RunSummary = {
@@ -278,7 +300,7 @@ export class SchedulesService implements OnApplicationBootstrap {
     const def = KINDS[s.kind];
     const numberIds = await this.oneClick.senders(def.use);
     const r = await this.oneClick.createCampaign({
-      kind: 'marks', ref: `batch-${s.id}`, label: `${def.title} · ${s.name}`, template: s.template, numberIds, use: def.use, data, auto: !!slot,
+      kind: 'marks', ref: `batch-${s.id}`, label: `${def.title} · ${s.name}`, template: current(s.template), numberIds, use: def.use, data, auto: !!slot,
     });
     await this.db.event('campaign', `Batch "${s.name}" marks summary: ${data.size} students (${r.total} messages) — ${period}`);
     return { ...base, campaignId: r.campaignId, messages: r.total };
@@ -289,6 +311,7 @@ export class SchedulesService implements OnApplicationBootstrap {
 export class SchedulesController {
   constructor(private readonly svc: SchedulesService) {}
   @Get() list() { return this.svc.list(); }
+  @Get('status') status() { return this.svc.status(); }
   @Post() create(@Body() b: ScheduleInput) { return this.svc.save(null, b); }
   @Put(':id') update(@Param('id', ParseIntPipe) id: number, @Body() b: ScheduleInput) { return this.svc.save(id, b); }
   @Delete(':id') remove(@Param('id', ParseIntPipe) id: number) { return this.svc.remove(id); }

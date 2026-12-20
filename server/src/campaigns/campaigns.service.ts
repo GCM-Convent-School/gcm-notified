@@ -1,5 +1,5 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
-import { fillParams, previewText, TEMPLATES } from '../meta/templates';
+import { fillButton, fillParams, previewText, TEMPLATES } from '../meta/templates';
 import { Db } from '../db/db.service';
 import { SettingsService } from '../settings/settings.service';
 import { NumbersService } from '../numbers/numbers.service';
@@ -344,7 +344,7 @@ export class CampaignsService {
     const optedOut = r.recipients.filter((x) => x.phone && opted.has(x.phone)).length;
     const samples = r.recipients.slice(0, limit).map((x) => ({
       to: x.display, phone: x.phone,
-      text: c.engine === 'meta' && TEMPLATES[c.meta_template?.name ?? ''] ? previewText(TEMPLATES[c.meta_template!.name], fillParams(TEMPLATES[c.meta_template!.name], x.vars))
+      text: c.engine === 'meta' && TEMPLATES[c.meta_template?.name ?? ''] ? previewText(TEMPLATES[c.meta_template!.name], fillParams(TEMPLATES[c.meta_template!.name], x.vars), fillButton(TEMPLATES[c.meta_template!.name], x.vars))
         : c.body ? safeRender(c.body, x.vars) : '',
     }));
     const numbers = (await this.numbers.list()).filter((n) =>
@@ -399,8 +399,9 @@ export class CampaignsService {
         let template: string | null = null;
         if (meta) {
           const params = fillParams(meta, rec.vars);
-          template = JSON.stringify({ name: meta.name, language: meta.language, params });
-          body = previewText(meta, params);
+          const button = fillButton(meta, rec.vars);
+          template = JSON.stringify({ name: meta.name, language: meta.language, params, ...(button ? { button } : {}) });
+          body = previewText(meta, params, button);
         }
         // Spread-out campaigns start at their start time; several per-child messages to one parent are 3 minutes apart
         const start = c.schedule?.mode === 'spread' ? Math.max(Date.now(), Date.parse(c.schedule.startAt)) : Date.now();

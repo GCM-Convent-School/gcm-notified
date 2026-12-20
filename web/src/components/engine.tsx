@@ -3,13 +3,13 @@ import { Link } from 'react-router-dom';
 import { api } from '../api';
 import { Badge, useToast } from './ui';
 
-export type Use = 'marks_daily' | 'marks_weekly' | 'marks_batch' | 'marks_manual' | 'fees' | 'birthday';
+export type Use = 'marks_batch' | 'marks_manual' | 'fees' | 'birthday';
 export type Engine = 'waha' | 'meta';
 export const USE_LABEL: Record<Use, string> = {
-  marks_daily: '📊 Daily Marks Report', marks_weekly: '🗓 Weekly Marks Report', marks_batch: '🧩 Batch marks summaries', marks_manual: '📝 Marks (manual)', fees: '💰 Fee reminders (scheduled & manual)', birthday: '🎂 Birthday wishes',
+  marks_batch: '🧩 Marks summaries (batch schedules)', marks_manual: '📝 Marks (manual)', fees: '💰 Fee reminders (scheduled & manual)', birthday: '🎂 Birthday wishes',
 };
 export const TEMPLATE_FOR: Record<Use, string> = {
-  marks_daily: 'gcm_marks_update', marks_manual: 'gcm_marks_update', marks_weekly: 'gcm_marks_weekly', marks_batch: 'gcm_marks_summary', fees: 'gcm_fee_reminder', birthday: 'gcm_birthday_wish',
+  marks_batch: 'gcm_marks_report', marks_manual: 'gcm_marks_report', fees: 'gcm_fee_reminder', birthday: 'gcm_birthday_wish',
 };
 
 export interface MetaConfig {
@@ -24,6 +24,7 @@ export interface MetaNumber {
 export interface MetaTemplate {
   name: string; language: string; category: 'UTILITY' | 'MARKETING'; body: string; footer: string; note: string;
   params: { n: number; expr: string; example: string }[]; uses: string[];
+  button: { text: string; url: string; example: string } | null;   // a link button, e.g. "View score card
   status: string; metaCategory: string | null; reason: string | null; checkedAt: string | null;
 }
 

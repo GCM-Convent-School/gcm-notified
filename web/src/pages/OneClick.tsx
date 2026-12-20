@@ -6,7 +6,7 @@ import { Phone, RevealAll, WaMark } from '../components/phone';
 import { SCHOOL_LABEL } from '../components/rules';
 import { ListPicker } from './CampaignEditor';
 import type { GroupNode } from './Contacts';
-import { DailyMarksReport, MarksPick, MarksPicker, WeeklyMarksReport } from './MarksReport';
+import { MarksPick, MarksPicker, MarksRankSettings } from './MarksReport';
 import { BatchSchedules } from './BatchSchedules';
 import { EnginesCard, EngineSwitch, MetaTemplate, setMetaCache, STATUS_TONE, statusText, useMeta, type Use } from '../components/engine';
 import { FeesReminders } from './FeesReport';
@@ -26,8 +26,8 @@ interface Fetched {
 
 const KINDS: Record<Kind, { icon: string; title: string; text: string; vars: [string, string][] }> = {
   marks: {
-    icon: '📝', title: 'Assessment marks', text: 'Pick classes, dates and tests — both parents get one statement per child with the class rank when it is fair.',
-    vars: [['marks', 'Test list'], ['total', 'Total'], ['max', 'Out of'], ['percent', '%'], ['rank_line', 'Rank / note'], ['period', 'Period'], ['student_name', 'Student'], ['class', 'Class'], ['section', 'Section'], ['parent_name', 'Parent']],
+    icon: '📝', title: 'Assessment marks', text: 'Both parents get subject-wise marks with ranks, the class rank and how it moved, the monthly average and a link to the full score card.',
+    vars: [['marks', 'Subject-wise marks'], ['total', 'Total'], ['max', 'Out of'], ['percent', '%'], ['rank_line', 'Class rank + movement'], ['monthly_line', 'Monthly average'], ['scorecard_link', 'Score card link'], ['period', 'Period'], ['student_name', 'Student'], ['class', 'Class'], ['section', 'Section'], ['parent_name', 'Parent']],
   },
   fees: {
     icon: '💰', title: 'Pending fees', text: "The father gets what's still outstanding for his child, straight from Frappe — weekly or every few days.",
@@ -53,12 +53,12 @@ interface RunsPage {
   stats: { runs: number; campaigns: number; total: number; sent: number; delivered: number; read: number; failed: number };
 }
 const AUTO: Record<Kind, { title: string; status: string }> = {
-  marks: { title: 'Daily Marks Report', status: '/oneclick/marks-report' },   // the weekly one has its own card inside
+  marks: { title: 'Batch schedules', status: '/oneclick/schedules/status' },
   fees: { title: 'Fee reminders', status: '/oneclick/fees-report' },
   birthday: { title: 'Birthday wishes', status: '/oneclick/birthdays' },
 };
 /** The engine switches that belong to each type (marks has four: daily, weekly, batch, manual). */
-const USES_OF: Record<Kind, Use[]> = { marks: ['marks_daily', 'marks_weekly', 'marks_batch', 'marks_manual'], fees: ['fees'], birthday: ['birthday'] };
+const USES_OF: Record<Kind, Use[]> = { marks: ['marks_batch', 'marks_manual'], fees: ['fees'], birthday: ['birthday'] };
 const VIEWS: [View, string][] = [['types', '🗂 Notification types'], ['engines', '⚙️ Sending engines'], ['history', '🕘 History']];
 const tabClass = (on: boolean) => `-mb-px flex items-center gap-1.5 border-b-2 px-3 py-2 text-sm ${on ? 'border-brand-700 font-medium text-brand-800' : 'border-transparent text-slate-500 hover:text-slate-700'}`;
 
@@ -106,7 +106,7 @@ function Types({ onPick }: { onPick: (k: Kind) => void }) {
 }
 
 function KindCard({ kind, onPick }: { kind: Kind; onPick: () => void }) {
-  const { data } = useLoad(() => api.get<{ settings: { enabled: boolean }; running: boolean; nextRuns?: string[]; nextRun?: { at: string } | null }>(AUTO[kind].status), [kind], 60_000);
+  const { data } = useLoad(() => api.get<{ settings: { enabled: boolean }; running: boolean; batches?: number; nextRuns?: string[]; nextRun?: { at: string } | null }>(AUTO[kind].status), [kind], 60_000);
   const meta = useMeta();
   const on = data?.settings.enabled;
   const next = data?.nextRuns?.[0] ?? data?.nextRun?.at;
@@ -115,7 +115,7 @@ function KindCard({ kind, onPick }: { kind: Kind; onPick: () => void }) {
     <button onClick={onPick} className="card group p-5 text-left transition hover:border-brand-600 hover:shadow-md">
       <div className="flex items-start justify-between gap-3">
         <div className="text-3xl">{KINDS[kind].icon}</div>
-        {data && <Badge tone={on ? 'green' : 'slate'}>{data.running ? 'Running…' : on ? 'Automatic: on' : 'Automatic: off'}</Badge>}
+        {data && <Badge tone={on ? 'green' : 'slate'}>{data.running ? 'Running…' : data.batches !== undefined ? (data.batches ? `${data.batches} batch${data.batches === 1 ? '' : 'es'} on` : 'No batch on') : on ? 'Automatic: on' : 'Automatic: off'}</Badge>}
       </div>
       <div className="mt-2 text-base font-semibold text-slate-900">{KINDS[kind].title}</div>
       <p className="mt-1 text-sm text-slate-600">{KINDS[kind].text}</p>
@@ -124,7 +124,7 @@ function KindCard({ kind, onPick }: { kind: Kind; onPick: () => void }) {
       </p>
       {engines.length > 0 && (
         <p className="mt-0.5 text-xs text-slate-500">
-          Sends with: {engines.length > 1 ? 'WAHA and Meta Cloud API (varies by report)' : engines[0] === 'meta' ? '☁️ Meta Cloud API' : '📱 WAHA'}
+          Sends with: {engines.length > 1 ? 'WAHA and Meta Cloud API (batch and manual differ)' : engines[0] === 'meta' ? '☁️ Meta Cloud API' : '📱 WAHA'}
         </p>
       )}
       <span className="mt-3 inline-block text-sm font-medium text-brand-700 group-hover:underline">Open — automatic & manual →</span>
@@ -145,7 +145,7 @@ function KindView({ kind, tab, onTab, onBack }: { kind: Kind; tab: Tab; onTab: (
         </div>
       </div>
       {tab === 'auto'
-        ? (kind === 'marks' ? <><DailyMarksReport /><WeeklyMarksReport /><BatchSchedules /></> : kind === 'fees' ? <FeesReminders /> : <BirthdayWishes />)
+        ? (kind === 'marks' ? <><BatchSchedules /><MarksRankSettings /></> : kind === 'fees' ? <FeesReminders /> : <BirthdayWishes />)
         : kind === 'birthday' ? <BirthdayManual /> : <Flow key={kind} kind={kind} />}
       <RecentRuns kind={kind} />
     </div>
@@ -368,7 +368,7 @@ function Flow({ kind }: { kind: Kind }) {
   const nav = useNavigate();
   const K = KINDS[kind];
   const { data: tree } = useLoad(() => api.get<GroupNode[]>('/groups'), []);
-  const { data: report } = useLoad(() => (kind === 'marks' ? api.get<any>('/oneclick/marks-report') : Promise.resolve(null)), [kind]);
+  const { data: rankSettings } = useLoad(() => (kind === 'marks' ? api.get<{ rules: { minEnteredPct: number } }>('/oneclick/marks-settings') : Promise.resolve(null)), [kind]);
   const { data: numbers } = useLoad(() => api.get<any[]>('/numbers'), []);
   const [pick, setPick] = useState<MarksPick | null>(null);
   const [groupIds, setGroupIds] = useState<number[]>([]);
@@ -459,7 +459,7 @@ function Flow({ kind }: { kind: Kind }) {
       <Card>
         <StepHead n={1} title={`${K.icon} ${K.title} — what to send`} done={!!data} />
         {kind === 'marks' ? (
-          <MarksPicker tree={schoolTree} minPct={report?.settings?.rules?.minEnteredPct ?? 70} onChange={setPick} />
+          <MarksPicker tree={schoolTree} minPct={rankSettings?.rules?.minEnteredPct ?? 70} onChange={setPick} />
         ) : (
           <div className="grid gap-4 md:grid-cols-3">
             <Field label="Only fees due by" hint="Empty = everything outstanding"><input className="input" type="date" value={dueBy} onChange={(e) => setDueBy(e.target.value)} /></Field>

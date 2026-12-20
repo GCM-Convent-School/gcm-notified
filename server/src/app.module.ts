@@ -23,12 +23,11 @@ import { ApiMediaService } from './api/api-media';
 import { BirthdayController, BirthdayService } from './oneclick/birthday.service';
 import { QueueController, QueueService } from './sender/queue.service';
 import { MetaController, MetaService, MetaWebhookController } from './meta/meta.service';
-import { MarksWeeklyController, MarksWeeklyService } from './oneclick/marks-weekly.service';
 import { InboxController, InboxService } from './inbox/inbox.service';
 import { WaCheckService } from './contacts/wa-check.service';
 import { OneClickController, OneClickService } from './oneclick/oneclick.service';
-import { MarksService } from './oneclick/marks.service';
-import { MarksReportController, MarksReportService } from './oneclick/marks-report.service';
+import { MarksService, MarksSettingsController } from './oneclick/marks.service';
+import { ScorecardController, ScorecardService } from './oneclick/scorecard.service';
 import { FeesReportController, FeesReportService } from './oneclick/fees-report.service';
 import { SchedulesController, SchedulesService } from './oneclick/schedules.service';
 
@@ -36,12 +35,12 @@ import { SchedulesController, SchedulesService } from './oneclick/schedules.serv
   imports: [ScheduleModule.forRoot()],
   controllers: [
     AuthController, SettingsController, NumbersController, ContactsController, MediaController,
-    CampaignsController, TemplatesController, WebhooksController, PublicApiController, ApiKeysController, OneClickController, MarksReportController, FeesReportController, BirthdayController, QueueController, MetaController, MetaWebhookController, MarksWeeklyController, InboxController, SchedulesController,
+    CampaignsController, TemplatesController, WebhooksController, PublicApiController, ApiKeysController, OneClickController, MarksSettingsController, ScorecardController, FeesReportController, BirthdayController, QueueController, MetaController, MetaWebhookController, InboxController, SchedulesController,
   ],
   providers: [
     { provide: APP_GUARD, useClass: AuthGuard },
     Db, WahaClient, SettingsService, AlertsService, NumbersService, FrappeSyncService, PeopleService, CampaignsService, SchedulerService, SenderService,
-    ApiService, ApiMediaService, WaCheckService, OneClickService, MarksService, MarksReportService, FeesReportService, BirthdayService, QueueService, MetaService, MarksWeeklyService, InboxService, SchedulesService,
+    ApiService, ApiMediaService, WaCheckService, OneClickService, MarksService, ScorecardService, FeesReportService, BirthdayService, QueueService, MetaService, InboxService, SchedulesService,
   ],
 })
 export class AppModule {}

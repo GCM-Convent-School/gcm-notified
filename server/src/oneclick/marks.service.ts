@@ -1,22 +1,26 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Get, Injectable, Logger, Put } from '@nestjs/common';
+import { randomBytes } from 'crypto';
 import { Db } from '../db/db.service';
 import { frappeConfigured } from '../config';
 import { FrappeAccessError, FrappeSyncService } from '../contacts/frappe-sync.service';
 import { SettingsService } from '../settings/settings.service';
+import { publicBase } from '../meta/templates';
 import { StudentRow } from '../campaigns/render';
-import { buildStatements, periodLabel, Result, testName } from './marks';
+import { averages, buildStatements, gradeScale, Lines, periodLabel, Progress, rankGroups, RankRules, Result, shiftFrappeTime, sinceLabel, testName } from './marks';
 import { StudentVars } from './build';
 
 const FIELDS = ['name', 'student', 'student_name', 'assessment_plan', 'assessment_group', 'course', 'student_group', 'program',
-  'total_score', 'maximum_score', 'creation', 'amended_from', 'comment'];
+  'total_score', 'maximum_score', 'creation', 'amended_from', 'comment', 'grade'];
 const isDay = (s: unknown): s is string => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s);
 
 export interface TestFilter { from?: string; to?: string; dateField?: 'added' | 'held'; groupIds?: number[]; types?: string[] }
 export interface Statement extends StudentVars { results: { name: string; plan: string }[] }
 
-/** Frappe marks → statements for students in the app. Shared by manual 1-Click marks and the Daily Marks Report. */
+/** Frappe marks → statements for students in the app. Shared by manual marks and batch schedules. */
 @Injectable()
 export class MarksService {
+  private readonly log = new Logger('Marks');
+
   constructor(private readonly db: Db, private readonly frappe: FrappeSyncService, private readonly settings: SettingsService) {}
 
   async frappeGet<T>(doctype: string, fields: string[], filters?: unknown[]): Promise<T[]> {
@@ -128,21 +132,69 @@ export class MarksService {
    * Statements for students in the app. `items` = what goes in the messages; `cohort` = every result of those tests (for ranks).
    * Returns local student id → statement, plus how many Frappe students are not in the app.
    */
-  async statements(items: Result[], cohort: Result[], period: string, groupIds: number[] = []) {
+  async statements(items: Result[], cohort: Result[], period: string, groupIds: number[] = [], window?: { since: string; until: string }) {
     const s = (await this.settings.get()).marksReport;
-    const byFrappe = buildStatements({ items, cohort, sectionSizes: await this.sectionSizes(), rules: s.rules, lines: s.lines, period });
+    const sizes = await this.sectionSizes();
+    // Rank movement and the monthly average are extras: if Frappe can't give them, the marks still go out
+    const extra = items.length ? await this.progress(items, sizes, s.rules, window).catch((e) => { this.log.warn(`Progress not added: ${(e as Error).message}`); return null; }) : null;
+    const byFrappe = buildStatements({ items, cohort, sectionSizes: sizes, rules: s.rules, lines: s.lines, period, ...(extra ?? {}) });
     const ids = groupIds.map(Number).filter(Number.isFinite);
     const students = await this.db.query<StudentRow & { frappe_id: string }>(
       `select s.* from students s join contact_groups g on g.id = s.group_id
        where s.active and s.frappe_id = any($1) and (cardinality($2::int[]) = 0 or g.id = any($2) or g.parent_id = any($2))
        order by s.program, s.section, s.student_name`, [[...byFrappe.keys()], ids]);
     const plan = new Map(items.map((r) => [r.name, r.assessment_plan]));
+    const cards = await this.cardTokens(students.map((st) => st.id));
     const data = new Map<number, Statement>();
     for (const st of students) {
       const v = byFrappe.get(st.frappe_id)!;
-      data.set(st.id, { summary: v.summary, vars: v.vars, results: v.results.map((name) => ({ name, plan: plan.get(name)! })) });
+      const token = cards.get(st.id) ?? '';
+      const vars = { ...v.vars, scorecard_token: token, scorecard_link: token ? `${publicBase()}/s/${token}` : '' };
+      data.set(st.id, { summary: v.summary, vars, results: v.results.map((name) => ({ name, plan: plan.get(name)! })) });
     }
     return { students, data, notInApp: ids.length ? 0 : byFrappe.size - students.length };
+  }
+
+  /**
+   * For each student in `items`: their class rank in the period just before this one (same length, at least
+   * a week — "since last week" for a weekly batch) and their average over the last 30 days and the 30 before.
+   * `window` is the period the statement covers; without one (manual marks) it is the days the marks were added.
+   */
+  async progress(items: Result[], sizes: Map<string, number>, rules: RankRules, window?: { since: string; until: string }) {
+    const added = items.map((r) => r.creation.slice(0, 19)).sort();
+    const until = window?.until ?? added[added.length - 1];
+    const since = window?.since ?? added[0];
+    const days = Math.max(7, (Date.parse(`${until.replace(' ', 'T')}Z`) - Date.parse(`${since.replace(' ', 'T')}Z`)) / 86_400_000);
+    const prevSince = shiftFrappeTime(since, -days);
+    const monthMid = shiftFrappeTime(until, -30), monthFrom = shiftFrappeTime(until, -60);
+    const sections = [...new Set(items.map((r) => r.student_group).filter(Boolean) as string[])];
+    const recent = await this.results([['creation', '>', prevSince < monthFrom ? prevSince : monthFrom], ['creation', '<=', until],
+      ...(sections.length && sections.length <= 100 ? [['student_group', 'in', sections]] : [])]);
+    // The previous period's rank: tests marked then, not ones still being marked in this period
+    const nowPlans = new Set(items.map((r) => r.assessment_plan));
+    const prevItems = recent.filter((r) => r.creation.slice(0, 19) > prevSince && r.creation.slice(0, 19) <= since && !nowPlans.has(r.assessment_plan));
+    const prevPlans = new Set(prevItems.map((r) => r.assessment_plan));
+    const before = rankGroups(prevItems, recent.filter((r) => prevPlans.has(r.assessment_plan)), sizes, rules);
+    const monthNow = averages(recent, monthMid, until), monthBefore = averages(recent, monthFrom, monthMid);
+    const progress = new Map<string, Progress>();
+    for (const st of new Set(items.map((r) => r.student))) {
+      progress.set(st, { before: before.get(`${st}|`), monthNow: monthNow.get(st), monthBefore: monthBefore.get(st) });
+    }
+    return { progress, gradeOf: gradeScale(recent), since: sinceLabel(days) };
+  }
+
+  /** Each student's score card code (made once, then reused in every message): the link is PUBLIC_URL/s/<code>. */
+  async cardTokens(studentIds: number[]): Promise<Map<number, string>> {
+    if (!studentIds.length) return new Map();
+    const have = await this.db.query<{ student_id: number; token: string }>('select student_id, token from scorecard_links where student_id = any($1)', [studentIds]);
+    const found = new Map(have.map((r) => [r.student_id, r.token]));
+    const missing = studentIds.filter((id) => !found.has(id));
+    if (missing.length) {
+      await this.db.query(`insert into scorecard_links(student_id, token) select * from unnest($1::int[], $2::text[]) on conflict (student_id) do nothing`,
+        [missing, missing.map(() => randomBytes(18).toString('base64url'))]);
+      for (const r of await this.db.query<{ student_id: number; token: string }>('select student_id, token from scorecard_links where student_id = any($1)', [missing])) found.set(r.student_id, r.token);
+    }
+    return found;
   }
 
   /** Manual: chosen tests → statements (results already sent are left out unless `includeSent`). */
@@ -166,5 +218,24 @@ export class MarksService {
           [r.name, r.plan, studentId, campaignId, runId]);
       }
     }
+  }
+}
+
+/** Rank rules and the rank lines, shared by batch summaries and manual marks (they used to sit in the Daily report). */
+@Controller('oneclick/marks-settings')
+export class MarksSettingsController {
+  constructor(private readonly settings: SettingsService, private readonly db: Db) {}
+
+  @Get() async get() {
+    const m = (await this.settings.get()).marksReport;
+    return { rules: m.rules, lines: m.lines };
+  }
+
+  @Put() async save(@Body() b: { rules?: Partial<RankRules>; lines?: Partial<Lines> }) {
+    const cur = (await this.settings.get()).marksReport;
+    await this.settings.update({ marksReport: { ...cur, rules: { ...cur.rules, ...(b?.rules ?? {}) }, lines: { ...cur.lines, ...(b?.lines ?? {}) } } });
+    const m = (await this.settings.get()).marksReport;
+    await this.db.event('settings', `Marks ranks: shown when ≥ ${m.rules.minRanked} students and ≥ ${m.rules.minEnteredPct}% of the section are marked; top ${m.rules.topPct}% see their rank`);
+    return this.get();
   }
 }

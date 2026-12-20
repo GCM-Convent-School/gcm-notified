@@ -8,7 +8,7 @@ import { buildFees, fmtDate, rupees, StudentVars } from './build';
 import { localDay } from '../campaigns/schedule';
 import { MarksService, Statement, TestFilter } from './marks.service';
 import { MetaService } from '../meta/meta.service';
-import { fillParams, previewText, TEMPLATE_FOR, TEMPLATES, type Use } from '../meta/templates';
+import { fillButton, fillParams, previewText, TEMPLATE_FOR, TEMPLATES, type Use } from '../meta/templates';
 
 type Kind = 'marks' | 'fees' | 'birthday';
 const TYPE: Record<Kind, 'academic' | 'fees' | 'greeting'> = { marks: 'academic', fees: 'fees', birthday: 'greeting' };
@@ -28,7 +28,7 @@ export interface CampaignSpec {
   kind: Kind; ref: string; label: string; template: string; numberIds: number[];
   use: Use;                          // which engine switch applies (Settings → engines)
   data: Map<number, StudentVars>;
-  auto?: boolean;                    // sent by a schedule (Daily Marks Report / fee reminders / birthdays), not by hand
+  auto?: boolean;                    // sent by a schedule (batch marks summaries / fee reminders / birthdays), not by hand
   quietHours?: boolean;              // false = send even during quiet hours (midnight birthday wishes)
 }
 
@@ -159,7 +159,7 @@ export class OneClickService {
     const use: Use = f.kind === 'marks' ? 'marks_manual' : f.kind === 'fees' ? 'fees' : 'birthday';
     if (s.engines[use] === 'meta') {
       const def = TEMPLATES[TEMPLATE_FOR[use]];
-      return { to, text: previewText(def, fillParams(def, vars)), engine: 'meta', template: def.name };
+      return { to, text: previewText(def, fillParams(def, vars), fillButton(def, vars)), engine: 'meta', template: def.name };
     }
     return { to, text: renderMessage(b.template, vars), engine: 'waha' };
   }

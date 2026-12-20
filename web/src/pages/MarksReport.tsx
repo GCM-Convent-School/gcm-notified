@@ -6,251 +6,67 @@ import { EngineSwitch } from '../components/engine';
 import { ListPicker } from './CampaignEditor';
 import type { GroupNode } from './Contacts';
 
-interface ReportSettings {
-  enabled: boolean; time: string; days: number[]; skipHolidays: boolean; startFrom: string;
+interface RankSettings {
   rules: { minRanked: number; minEnteredPct: number; topPct: number };
   lines: { rankLine: string; bottomLine: string };
-  template: string;
 }
-interface Run {
-  id: number; run_day: string; started_at: string; ok: boolean | null; manual: boolean; campaign_id: number | null;
-  summary: { students?: number; messages?: number; tests?: string[]; held?: string[]; corrections?: string[]; notInApp?: number; error?: string } | null;
-}
-interface Status { settings: ReportSettings; running: boolean; nextRuns: string[]; runs: Run[]; held: number }
 
-const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-const today = () => new Date().toLocaleDateString('en-CA');
-
-/** Daily Marks Report: on/off, when it runs, rank rules and the message — plus the last runs. */
-export function DailyMarksReport() {
+/**
+ * Who sees a rank in marks messages (batch summaries and manual marks) and how the rank line reads.
+ * Used to sit inside the Daily Marks Report, which is gone: recurring marks now run only as batch schedules.
+ */
+export function MarksRankSettings() {
   const toast = useToast();
-  const st = useLoad(() => api.get<Status>('/oneclick/marks-report'), [], 30_000);
-  const [draft, setDraft] = useState<ReportSettings | null>(null);
-  const [open, setOpen] = useState(false);
+  const st = useLoad(() => api.get<RankSettings>('/oneclick/marks-settings'), []);
+  const [draft, setDraft] = useState<RankSettings | null>(null);
   const [busy, setBusy] = useState(false);
-  useEffect(() => { if (st.data && !draft) setDraft(st.data.settings); }, [st.data]);
-  if (!st.data || !draft) return <Card title="📊 Daily Marks Report"><p className="text-sm text-slate-500">{st.error ?? 'Loading…'}</p></Card>;
-
-  const saved = st.data.settings;
-  const dirty = JSON.stringify(draft) !== JSON.stringify(saved);
-  const set = (p: Partial<ReportSettings>) => setDraft({ ...draft, ...p });
-  const save = async (patch: Partial<ReportSettings>, msg: string) => {
+  useEffect(() => { if (st.data && !draft) setDraft(st.data); }, [st.data]);
+  if (!st.data || !draft) return <Card title="🏅 Ranks in marks messages"><p className="text-sm text-slate-500">{st.error ?? 'Loading…'}</p></Card>;
+  const dirty = JSON.stringify(draft) !== JSON.stringify(st.data);
+  const rules = (p: Partial<RankSettings['rules']>) => setDraft({ ...draft, rules: { ...draft.rules, ...p } });
+  const lines = (p: Partial<RankSettings['lines']>) => setDraft({ ...draft, lines: { ...draft.lines, ...p } });
+  const save = async () => {
     setBusy(true);
-    try { const r = await api.put<Status>('/oneclick/marks-report', patch); st.setData(r); setDraft(r.settings); toast(msg); }
+    try { const r = await api.put<RankSettings>('/oneclick/marks-settings', draft); st.setData(r); setDraft(r); toast('Rank rules saved'); }
     catch (e) { toast((e as Error).message, 'error'); } finally { setBusy(false); }
   };
-  const toggle = (on: boolean) => {
-    if (on && !confirm(`Turn on the Daily Marks Report?\n\nEvery day at ${draft.time} (${draft.days.map((d) => DAYS[d]).join(', ')}), marks added in Frappe since the last run go to both parents. It starts with marks added from now on.`)) return;
-    save({ ...draft, enabled: on }, on ? 'Daily Marks Report is on' : 'Daily Marks Report is off — nothing more will be sent');
-  };
-  const runNow = async () => {
-    if (!confirm('Send everything added since the last run now? This does not replace the scheduled run.')) return;
-    setBusy(true);
-    try { const r = await api.post('/oneclick/marks-report/run'); toast(r.students ? `Sending for ${r.students} students (${r.messages} messages)` : 'No new marks to send'); st.reload(); }
-    catch (e) { toast((e as Error).message, 'error'); st.reload(); } finally { setBusy(false); }
-  };
-  const last = st.data.runs[0];
-
   return (
-    <Card>
-      <div className="flex flex-wrap items-start gap-4">
-        <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-2">
-            <h2 className="text-base font-semibold text-slate-900">📊 Daily Marks Report</h2>
-            <Badge tone={saved.enabled ? 'green' : 'slate'}>{saved.enabled ? 'On' : 'Off'}</Badge>
-            {st.data.running && <Badge tone="amber">Running…</Badge>}
+    <Card title="🏅 Ranks in marks messages">
+      <p className="mb-3 text-sm text-slate-600">
+        Every marks message shows each subject's marks (the <b>average</b> when a subject had several tests) with its rank, the <b>class rank</b> and how it
+        moved since the period before (<i>since last week</i> for a weekly batch), the <b>monthly average</b> with its grade and how it changed from last month,
+        and a link to the child's <b>score card</b>. The rules below decide when a rank is fair to show.
+      </p>
+      <div className="grid gap-4 lg:grid-cols-2">
+        <div className="space-y-3">
+          <div className="grid grid-cols-3 gap-3">
+            <Field label="Rank only if ≥ students" hint="ranked in the section"><input type="number" className="input" min={2} value={draft.rules.minRanked} onChange={(e) => rules({ minRanked: Number(e.target.value) })} /></Field>
+            <Field label="…and ≥ % of section" hint="else no rank line"><input type="number" className="input" min={0} max={100} value={draft.rules.minEnteredPct} onChange={(e) => rules({ minEnteredPct: Number(e.target.value) })} /></Field>
+            <Field label="Show rank to top %" hint="the rest get the note"><input type="number" className="input" min={1} max={100} value={draft.rules.topPct} onChange={(e) => rules({ topPct: Number(e.target.value) })} /></Field>
           </div>
-          <p className="mt-1 text-sm text-slate-600">
-            Marks added in Frappe since the last run go to <b>both parents</b> as one message per student, with the daily class rank when it is fair.
-            You get a summary on WhatsApp after each run.
-          </p>
-          <p className="mt-1 text-xs text-slate-500">
-            {saved.enabled ? <>Next: {st.data.nextRuns.length ? st.data.nextRuns.map((d) => fmtDate(d)).join(' · ') : 'no sending day in the next month'}</> : 'Off — nothing is sent automatically.'}
-            {last && <> · Last run {fmtDate(last.started_at)}: {last.ok === false ? <span className="text-red-600">failed — {last.summary?.error}</span> : last.summary?.students ? `${last.summary.students} students` : 'no new marks'}</>}
-            {st.data.held > 0 && <> · <span className="text-amber-700">{st.data.held} test{st.data.held === 1 ? '' : 's'} held back</span></>}
-          </p>
+          <p className="text-xs text-slate-500">A student absent (0) in any of the tests gets their marks but no rank. Equal scores share a rank. Subject ranks follow the same rules.</p>
         </div>
-        <div className="pt-1"><Toggle checked={saved.enabled} onChange={toggle} label={saved.enabled ? 'On' : 'Off'} /></div>
-      </div>
-      <div className="mt-3 rounded-lg bg-slate-50 px-3 py-2"><EngineSwitch use="marks_daily" /></div>
-
-      <div className="mt-4 grid gap-4 md:grid-cols-[auto_1fr_auto]">
-        <Field label="Start sending at"><input type="time" className="input w-32" value={draft.time} onChange={(e) => set({ time: e.target.value })} /></Field>
-        <div>
-          <span className="label">On these days</span>
-          <div className="flex flex-wrap gap-1.5">
-            {DAYS.map((d, i) => {
-              const on = draft.days.includes(i);
-              return <button key={d} type="button" onClick={() => set({ days: on ? draft.days.filter((x) => x !== i) : [...draft.days, i].sort() })}
-                className={`rounded-lg border px-2.5 py-1.5 text-sm ${on ? 'border-brand-600 bg-brand-50 font-medium text-brand-800' : 'border-slate-200 text-slate-500 hover:bg-slate-50'}`}>{d}</button>;
-            })}
-          </div>
-          <div className="mt-2"><Toggle checked={draft.skipHolidays} onChange={(v) => set({ skipHolidays: v })} label="Skip school holidays" hint="Holidays from Frappe and Settings. Marks from a skipped day go in the next run." /></div>
-        </div>
-        <div className="flex flex-col items-end gap-2">
-          <button className="btn-secondary" disabled={busy || st.data.running} onClick={runNow}>Run now</button>
-          <button className="btn-ghost text-xs" onClick={() => setOpen(!open)}>{open ? 'Hide' : 'Rank rules & message'} {open ? '▴' : '▾'}</button>
-        </div>
-      </div>
-      <p className="mt-2 text-xs text-slate-500">Sending stops at quiet hours and continues in the morning. Pacing follows the 📝 Academic message type.</p>
-
-      {open && (
-        <div className="mt-4 grid gap-4 border-t border-slate-100 pt-4 lg:grid-cols-2">
-          <div className="space-y-3">
-            <div className="grid grid-cols-3 gap-3">
-              <Field label="Rank only if ≥ students" hint="ranked in the section"><input type="number" className="input" min={2} value={draft.rules.minRanked} onChange={(e) => set({ rules: { ...draft.rules, minRanked: Number(e.target.value) } })} /></Field>
-              <Field label="…and ≥ % of section" hint="else no rank line"><input type="number" className="input" min={0} max={100} value={draft.rules.minEnteredPct} onChange={(e) => set({ rules: { ...draft.rules, minEnteredPct: Number(e.target.value) } })} /></Field>
-              <Field label="Show rank to top %" hint="the rest get the note"><input type="number" className="input" min={1} max={100} value={draft.rules.topPct} onChange={(e) => set({ rules: { ...draft.rules, topPct: Number(e.target.value) } })} /></Field>
-            </div>
-            <Field label={`Rank line (top ${draft.rules.topPct}%)`} hint={<>Fields: <code>{'{{rank}}'}</code> <code>{'{{of}}'}</code> <code>{'{{section}}'}</code> <code>{'{{first_name}}'}</code></>}>
-              <input className="input" value={draft.lines.rankLine} onChange={(e) => set({ lines: { ...draft.lines, rankLine: e.target.value } })} />
-            </Field>
-            <Field label={`Note instead of rank (bottom ${100 - draft.rules.topPct}%)`} hint="No rank number is ever shown to this group.">
-              <textarea className="input h-20" value={draft.lines.bottomLine} onChange={(e) => set({ lines: { ...draft.lines, bottomLine: e.target.value } })} />
-            </Field>
-            <p className="text-xs text-slate-500">A student absent (0) in any of the tests gets their marks but no rank line. Equal scores share a rank.</p>
-          </div>
-          <Field label="Message" hint={<>Fields: <code>{'{{period}}'}</code> <code>{'{{marks}}'}</code> <code>{'{{total}}'}</code> <code>{'{{max}}'}</code> <code>{'{{percent}}'}</code> <code>{'{{rank_line}}'}</code> <code>{'{{student_name}}'}</code> <code>{'{{section}}'}</code>. Also used by manual marks below.</>}>
-            <textarea className="input h-64 font-mono text-[13px]" value={draft.template} onChange={(e) => set({ template: e.target.value })} />
+        <div className="space-y-3">
+          <Field label={`Rank line (top ${draft.rules.topPct}%)`} hint={<>Fields: <code>{'{{rank}}'}</code> <code>{'{{of}}'}</code> <code>{'{{section}}'}</code> <code>{'{{first_name}}'}</code> <code>{'{{rank_move}}'}</code> — the movement is added at the end when the line doesn't place it.</>}>
+            <input className="input" value={draft.lines.rankLine} onChange={(e) => lines({ rankLine: e.target.value })} />
+          </Field>
+          <Field label={`Note instead of rank (bottom ${100 - draft.rules.topPct}%)`} hint="No rank number is ever shown to this group.">
+            <textarea className="input h-20" value={draft.lines.bottomLine} onChange={(e) => lines({ bottomLine: e.target.value })} />
           </Field>
         </div>
-      )}
+      </div>
       {dirty && (
         <div className="mt-4 flex items-center justify-end gap-2">
-          <button className="btn-ghost" onClick={() => setDraft(saved)}>Undo changes</button>
-          <button className="btn-primary" disabled={busy} onClick={() => save(draft, 'Saved')}>Save</button>
+          <button className="btn-ghost" onClick={() => setDraft(st.data ?? null)}>Undo changes</button>
+          <button className="btn-primary" disabled={busy} onClick={save}>Save</button>
         </div>
-      )}
-
-      {st.data.runs.length > 0 && (
-        <details className="mt-4 border-t border-slate-100 pt-3">
-          <summary className="cursor-pointer text-sm font-medium text-slate-700">Last runs</summary>
-          <table className="table mt-2">
-            <thead><tr><th>When</th><th>Result</th><th>Tests</th><th>Held back / changed</th><th /></tr></thead>
-            <tbody>{st.data.runs.map((r) => (
-              <tr key={r.id}>
-                <td className="whitespace-nowrap text-xs">{fmtDate(r.started_at)}{r.manual && <div className="text-slate-500">run now</div>}</td>
-                <td>{r.ok === null ? <Badge tone="amber">running</Badge> : !r.ok ? <span className="text-xs text-red-600">{r.summary?.error}</span>
-                  : r.summary?.students ? <span className="text-sm">{r.summary.students} students · {r.summary.messages} msgs</span> : <span className="text-xs text-slate-500">no new marks</span>}</td>
-                <td className="text-xs text-slate-600">{r.summary?.tests?.join(', ') || '—'}</td>
-                <td className="text-xs text-amber-700">{[...(r.summary?.held ?? []), ...(r.summary?.corrections ?? []).map((c) => `changed: ${c}`)].join(' · ') || '—'}</td>
-                <td>{r.campaign_id && <Link to={`/campaigns/${r.campaign_id}`} className="text-xs text-brand-700 hover:underline">report →</Link>}</td>
-              </tr>))}</tbody>
-          </table>
-        </details>
-      )}
-    </Card>
-  );
-}
-
-interface WeeklySettings { enabled: boolean; day: number; time: string; skipHolidays: boolean; template: string }
-interface WeeklyRun {
-  id: number; run_day: string; started_at: string; ok: boolean | null; manual: boolean; campaign_id: number | null;
-  summary: { students?: number; messages?: number; tests?: string[]; period?: string; notInApp?: number; error?: string } | null;
-}
-interface WeeklyStatus { settings: WeeklySettings; running: boolean; nextRuns: string[]; runs: WeeklyRun[] }
-const FULL_DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
-
-/** Weekly Marks Report: one summary per student of everything marked that week, ranked on the week's total. */
-export function WeeklyMarksReport() {
-  const toast = useToast();
-  const st = useLoad(() => api.get<WeeklyStatus>('/oneclick/marks-weekly'), [], 30_000);
-  const [draft, setDraft] = useState<WeeklySettings | null>(null);
-  const [open, setOpen] = useState(false);
-  const [busy, setBusy] = useState(false);
-  useEffect(() => { if (st.data && !draft) setDraft(st.data.settings); }, [st.data]);
-  if (!st.data || !draft) return <Card title="🗓 Weekly Marks Report"><p className="text-sm text-slate-500">{st.error ?? 'Loading…'}</p></Card>;
-
-  const saved = st.data.settings;
-  const dirty = JSON.stringify(draft) !== JSON.stringify(saved);
-  const set = (p: Partial<WeeklySettings>) => setDraft({ ...draft, ...p });
-  const save = async (patch: Partial<WeeklySettings>, msg: string) => {
-    setBusy(true);
-    try { const r = await api.put<WeeklyStatus>('/oneclick/marks-weekly', patch); st.setData(r); setDraft(r.settings); toast(msg); }
-    catch (e) { toast((e as Error).message, 'error'); } finally { setBusy(false); }
-  };
-  const toggle = (on: boolean) => {
-    if (on && !confirm(`Turn on the Weekly Marks Report?\n\nEvery ${FULL_DAYS[draft.day]} at ${draft.time}, both parents get one summary of all tests marked in the last 7 days, with the class rank on the week's total when it is fair.`)) return;
-    save({ ...draft, enabled: on }, on ? 'Weekly Marks Report is on' : 'Weekly Marks Report is off');
-  };
-  const runNow = async () => {
-    if (!confirm("Send this week's summary now (marks added in the last 7 days)? The scheduled one still goes out.")) return;
-    setBusy(true);
-    try { const r = await api.post('/oneclick/marks-weekly/run'); toast(r.students ? `Sending for ${r.students} students (${r.messages} messages)` : 'No marks added this week'); st.reload(); }
-    catch (e) { toast((e as Error).message, 'error'); st.reload(); } finally { setBusy(false); }
-  };
-  const last = st.data.runs[0];
-
-  return (
-    <Card>
-      <div className="flex flex-wrap items-start gap-4">
-        <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-2">
-            <h2 className="text-base font-semibold text-slate-900">🗓 Weekly Marks Report</h2>
-            <Badge tone={saved.enabled ? 'green' : 'slate'}>{saved.enabled ? 'On' : 'Off'}</Badge>
-            {st.data.running && <Badge tone="amber">Running…</Badge>}
-          </div>
-          <p className="mt-1 text-sm text-slate-600">
-            Once a week, <b>both parents</b> get one summary of every test marked that week — the week's total and the class rank on it when it is fair (same rank rules as the daily report).
-            Works alongside the daily report, or on its own.
-          </p>
-          <p className="mt-1 text-xs text-slate-500">
-            {saved.enabled ? <>Next: {st.data.nextRuns.length ? st.data.nextRuns.map((d) => fmtDate(d)).join(' · ') : 'none soon'}</> : 'Off — nothing is sent automatically.'}
-            {last && <> · Last run {fmtDate(last.started_at)}: {last.ok === false ? <span className="text-red-600">failed — {last.summary?.error}</span> : last.summary?.students ? `${last.summary.students} students` : 'no marks that week'}</>}
-          </p>
-        </div>
-        <div className="pt-1"><Toggle checked={saved.enabled} onChange={toggle} label={saved.enabled ? 'On' : 'Off'} /></div>
-      </div>
-      <div className="mt-3 rounded-lg bg-slate-50 px-3 py-2"><EngineSwitch use="marks_weekly" /></div>
-
-      <div className="mt-4 grid gap-4 md:grid-cols-[auto_auto_1fr_auto]">
-        <Field label="Day">
-          <select className="input w-40" value={draft.day} onChange={(e) => set({ day: Number(e.target.value) })}>
-            {FULL_DAYS.map((d, i) => <option key={d} value={i}>{d}</option>)}
-          </select>
-        </Field>
-        <Field label="Send at"><input type="time" className="input w-32" value={draft.time} onChange={(e) => set({ time: e.target.value })} /></Field>
-        <div className="pt-6"><Toggle checked={draft.skipHolidays} onChange={(v) => set({ skipHolidays: v })} label="Skip if it is a school holiday" /></div>
-        <div className="flex flex-col items-end gap-2">
-          <button className="btn-secondary" disabled={busy || st.data.running} onClick={runNow}>Send now</button>
-          <button className="btn-ghost text-xs" onClick={() => setOpen(!open)}>{open ? 'Hide message' : 'Message'} {open ? '▴' : '▾'}</button>
-        </div>
-      </div>
-      {open && (
-        <div className="mt-4 border-t border-slate-100 pt-4">
-          <Field label="Message (WAHA)" hint={<>Fields: <code>{'{{period}}'}</code> (the week) <code>{'{{marks}}'}</code> <code>{'{{total}}'}</code> <code>{'{{max}}'}</code> <code>{'{{percent}}'}</code> <code>{'{{rank_line}}'}</code> <code>{'{{student_name}}'}</code> <code>{'{{section}}'}</code>. On the Meta Cloud API the approved template <code>gcm_marks_weekly</code> is sent instead.</>}>
-            <textarea className="input h-64 font-mono text-[13px]" value={draft.template} onChange={(e) => set({ template: e.target.value })} />
-          </Field>
-        </div>
-      )}
-      {dirty && (
-        <div className="mt-4 flex items-center justify-end gap-2">
-          <button className="btn-ghost" onClick={() => setDraft(saved)}>Undo changes</button>
-          <button className="btn-primary" disabled={busy} onClick={() => save(draft, 'Saved')}>Save</button>
-        </div>
-      )}
-      {st.data.runs.length > 0 && (
-        <details className="mt-4 border-t border-slate-100 pt-3">
-          <summary className="cursor-pointer text-sm font-medium text-slate-700">Last runs</summary>
-          <table className="table mt-2">
-            <thead><tr><th>When</th><th>Week</th><th>Result</th><th>Tests</th><th /></tr></thead>
-            <tbody>{st.data.runs.map((r) => (
-              <tr key={r.id}>
-                <td className="whitespace-nowrap text-xs">{fmtDate(r.started_at)}{r.manual && <div className="text-slate-500">send now</div>}</td>
-                <td className="whitespace-nowrap text-xs">{r.summary?.period ?? '—'}</td>
-                <td>{r.ok === null ? <Badge tone="amber">running</Badge> : !r.ok ? <span className="text-xs text-red-600">{r.summary?.error}</span>
-                  : r.summary?.students ? <span className="text-sm">{r.summary.students} students · {r.summary.messages} msgs</span> : <span className="text-xs text-slate-500">no marks</span>}</td>
-                <td className="text-xs text-slate-600">{r.summary?.tests?.join(', ') || '—'}</td>
-                <td>{r.campaign_id && <Link to={`/campaigns/${r.campaign_id}`} className="text-xs text-brand-700 hover:underline">report →</Link>}</td>
-              </tr>))}</tbody>
-          </table>
-        </details>
       )}
     </Card>
   );
 }
 
 // ---------- manual: pick tests ----------
+const today = () => new Date().toLocaleDateString('en-CA');
 interface Test { plan: string; heldOn: string | null; name: string; course: string; type: string; class: string; section: string; results: number; size: number; sent: number; addedFrom: string; addedTo: string }
 export interface MarksPick { plans: string[]; includeSent: boolean; from: string; to: string; dateField: 'added' | 'held'; groupIds: number[] }
 

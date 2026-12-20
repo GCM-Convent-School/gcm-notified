@@ -90,8 +90,9 @@ export function BatchSchedules() {
           </div>
           <p className="mt-1 text-sm text-slate-600">
             Group classes into batches, each with its own day for the marks summary — e.g. Primary every Friday, Class 9–10 every 14 days.
-            <b> Both parents</b> get one summary per student of everything marked since that batch's last run, ranked on the period's total when it is fair.
-            A class can be in only one batch that is on. Works alongside the daily and weekly reports — switch those off if batches replace them.
+            <b> Both parents</b> get one summary per student of everything marked since that batch's last run: subject-wise marks with ranks (the average when a
+            subject had several tests), the class rank and how it moved since the period before, the monthly average and a link to the child's score card.
+            A class can be in only one batch that is on.
           </p>
         </div>
         <button className="btn-primary" onClick={add}>+ Add batch</button>
@@ -222,7 +223,7 @@ function BatchEditor({ draft, onChange, tree, defaultTemplate }: { draft: Draft;
         {whenText(r, draft.time)} — each summary covers the marks added since this batch's last run (at most 31 days).
       </p>
 
-      <Field label="Message (WAHA)" hint={<>Fields: <code>{'{{period}}'}</code> <code>{'{{marks}}'}</code> <code>{'{{total}}'}</code> <code>{'{{max}}'}</code> <code>{'{{percent}}'}</code> <code>{'{{rank_line}}'}</code> <code>{'{{student_name}}'}</code> <code>{'{{section}}'}</code> <code>{'{{batch}}'}</code>. On the Meta Cloud API the approved template <code>gcm_marks_summary</code> is sent instead.</>}>
+      <Field label="Message (WAHA)" hint={<>Fields: <code>{'{{period}}'}</code> <code>{'{{marks}}'}</code> (subject-wise, with ranks) <code>{'{{total}}'}</code> <code>{'{{max}}'}</code> <code>{'{{percent}}'}</code> <code>{'{{rank_line}}'}</code> (class rank + movement) <code>{'{{monthly_line}}'}</code> <code>{'{{scorecard_link}}'}</code> <code>{'{{student_name}}'}</code> <code>{'{{section}}'}</code> <code>{'{{batch}}'}</code>. On the Meta Cloud API the approved template <code>gcm_marks_report</code> is sent instead, with a “View score card” button.</>}>
         <textarea className="input h-56 font-mono text-[13px]" value={draft.template} onChange={(e) => set({ template: e.target.value })} />
       </Field>
       {draft.template.trim() !== defaultTemplate.trim() && <button type="button" className="btn-ghost text-xs" onClick={() => set({ template: defaultTemplate })}>Reset message to default</button>}

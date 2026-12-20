@@ -139,16 +139,18 @@ export function MetaTab() {
               </div>
               {t.reason && <p className="mt-2 text-xs text-red-700">Meta's reason: {t.reason}</p>}
               {t.note && <p className="mt-2 text-xs text-amber-700">{t.note}</p>}
-              <div className="mt-3 grid gap-3 lg:grid-cols-[1fr_auto]">
+              <div className="mt-3 grid gap-3 lg:grid-cols-[minmax(0,1fr)_minmax(0,15rem)]">
                 <div className="whitespace-pre-wrap rounded-lg bg-[#d9fdd3] px-3 py-2 text-sm text-slate-800">
                   {t.body.split(/({{\d+}})/).map((p, i) => /^{{\d+}}$/.test(p)
                     ? <mark key={i} className="rounded bg-white/70 px-0.5 text-slate-900" title={t.params[Number(p.slice(2, -2)) - 1]?.expr}>{t.params[Number(p.slice(2, -2)) - 1]?.example}</mark>
                     : <span key={i}>{p}</span>)}
                   {t.footer && <div className="mt-1 text-xs text-slate-500">{t.footer}</div>}
+                  {t.button && <div className="mt-2 border-t border-black/10 pt-1.5 text-center text-sm font-medium text-sky-700" title={t.button.url}>🔗 {t.button.text}</div>}
                 </div>
-                <table className="text-xs">
+                <table className="self-start text-xs">
                   <tbody>{t.params.map((p) => (
-                    <tr key={p.n}><td className="pr-2 align-top font-mono text-slate-500">{`{{${p.n}}}`}</td><td className="font-mono text-slate-700">{p.expr}</td></tr>))}</tbody>
+                    <tr key={p.n}><td className="pr-2 align-top font-mono text-slate-500">{`{{${p.n}}}`}</td><td className="break-all align-top font-mono text-slate-700">{p.expr}</td></tr>))}
+                    {t.button && <tr><td className="pr-2 align-top text-slate-500">button</td><td className="break-all align-top font-mono text-slate-700">{t.button.url}</td></tr>}</tbody>
                 </table>
               </div>
               {t.checkedAt && <p className="mt-2 text-[11px] text-slate-400">Checked {fmtDate(t.checkedAt)}</p>}
@@ -157,7 +159,7 @@ export function MetaTab() {
         </div>
         <p className="mt-4 text-xs text-slate-500">
           Rather do it by hand? In WhatsApp Manager → Message templates → Create, pick <b>Utility</b>, use the same name and language (English, <code>en</code>), and paste the text
-          exactly — the app finds it by name. Pending templates are re-checked every 30 minutes.
+          exactly — the app finds it by name. Templates Meta doesn't have yet are submitted automatically, and their status is re-checked every 30 minutes.
         </p>
       </Card>
     </div>

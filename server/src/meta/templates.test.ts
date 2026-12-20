@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { cleanParam, createPayload, fillParams, previewText, TEMPLATE_FOR, TEMPLATES, USES, filledLength, MAX_BODY } from './templates';
+import { cleanParam, createPayload, fillButton, fillParams, previewText, TEMPLATE_FOR, TEMPLATES, USES, filledLength, MAX_BODY } from './templates';
 
 test('parameters become one clean line, never empty', () => {
   assert.equal(cleanParam('• Maths (10 Dec): 18/20\n• Science (11 Dec): 15/20'), 'Maths (10 Dec): 18/20; Science (11 Dec): 15/20');
@@ -20,23 +20,36 @@ test('every template is valid for Meta: numbered 1..n, params match, examples gi
     assert.equal(p.components[0].example!.body_text[0].length, def.params.length);
   }
   for (const u of USES) assert.ok(TEMPLATES[TEMPLATE_FOR[u]], u);
-  assert.equal(TEMPLATES.gcm_marks_update.category, 'UTILITY');
+  assert.equal(TEMPLATES.gcm_marks_report.category, 'UTILITY');
   assert.equal(TEMPLATES.gcm_fee_reminder.category, 'UTILITY');
 });
 
-test('a marks statement fills the template from the same variables as the WAHA message', () => {
-  const def = TEMPLATES.gcm_marks_update;
-  const params = fillParams(def, {
-    student_name: 'Aarav Sharma', section: '5TH A', class: '5TH', period: 'Marks added on 12 Dec 2026',
-    marks: '• Maths (10 Dec): 18/20\n• Science (11 Dec): 15/20', total: '33', max: '40', percent: '82.5', rank_line: '',
-  });
-  assert.deepEqual(params, ['Aarav Sharma', '5TH A', 'Marks added on 12 Dec 2026', 'Maths (10 Dec): 18/20; Science (11 Dec): 15/20', '33 / 40 (82.5%)',
-    'Class rank is shared once the whole class has been marked.']);
-  const text = previewText(def, params);
-  assert.ok(text.startsWith('Dear Parent,\n\nThis is an academic update from the school for Aarav Sharma, class 5TH A.\n\nUpdate: Marks added on 12 Dec 2026\nMarks: Maths'));
-  assert.ok(text.includes('\nRemarks: Class rank is shared once the whole class has been marked.\n'));
-  assert.ok(text.endsWith('GCM Convent School'));
+test('a marks report fills the template from the same variables as the WAHA message, with the score card button', () => {
+  const def = TEMPLATES.gcm_marks_report;
+  const vars = {
+    student_name: 'Aarav Sharma', section: '5TH A', class: '5TH', period: '7 Dec 2026 – 13 Dec 2026',
+    marks: '• *Maths* – Weekly Test (10 Dec): 18/20 (90%) · rank 3 of 32\n• *Science* – average 16.5/20 (83%) over 2 tests', total: '51', max: '60', percent: '85',
+    rank_text: '', month_text: "84% (grade B) — ▲ up 6% from last month's 78%", scorecard_token: 'k3Jd8sLq0pXa2mNv7RtY4wZe',
+  };
+  const params = fillParams(def, vars);
+  assert.deepEqual(params, ['Aarav Sharma', '5TH A', '7 Dec 2026 – 13 Dec 2026',
+    '*Maths* – Weekly Test (10 Dec): 18/20 (90%) · rank 3 of 32; *Science* – average 16.5/20 (83%) over 2 tests', '51 / 60 (85%)',
+    'shared once the whole class has been marked', "84% (grade B) — ▲ up 6% from last month's 78%"]);
+  const button = fillButton(def, vars);
+  assert.equal(button, 'k3Jd8sLq0pXa2mNv7RtY4wZe');
+  const text = previewText(def, params, button);
+  assert.ok(text.startsWith('Dear Parent,\n\nThis is the marks report from the school for Aarav Sharma, class 5TH A.\n\nPeriod: 7 Dec 2026 – 13 Dec 2026\nSubject-wise marks: *Maths*'));
+  assert.ok(text.includes('\nClass standing: shared once the whole class has been marked\nMonthly average: 84%'));
+  assert.ok(text.endsWith('GCM Convent School\n\n🔗 View score card: http://localhost:3000/s/k3Jd8sLq0pXa2mNv7RtY4wZe'), text);
   assert.ok(!text.includes('{{'));
+  assert.equal(fillButton(TEMPLATES.gcm_fee_reminder, vars), null);
+});
+
+test('the marks template is submitted with a link button whose code is the last part of the URL', () => {
+  const p = createPayload(TEMPLATES.gcm_marks_report, 'https://notify.example.in');
+  assert.deepEqual(p.components.map((c) => c.type), ['BODY', 'FOOTER', 'BUTTONS']);
+  assert.deepEqual(p.components[2].buttons, [{ type: 'URL', text: 'View score card', url: 'https://notify.example.in/s/{{1}}', example: ['https://notify.example.in/s/k3Jd8sLq0pXa2mNv7RtY4wZe'] }]);
+  assert.equal(createPayload(TEMPLATES.gcm_fee_reminder).components.length, 2);   // no button
 });
 
 test('every template is UTILITY, uses each {{n}} once and in order, and has an example per slot', () => {
@@ -58,15 +71,15 @@ test('no two {{slots}} sit next to each other: real words between every pair (Me
 
 test('a filled template never goes over Meta\'s 1024-character body limit: the long list is shortened instead', () => {
   const long = Array.from({ length: 40 }, (_, i) => `• Subject number ${i + 1} Unit Test (10 Dec): 18/20`).join('\n');
-  for (const name of ['gcm_marks_update', 'gcm_marks_weekly', 'gcm_marks_summary']) {
+  for (const name of ['gcm_marks_report']) {
     const def = TEMPLATES[name];
     const params = fillParams(def, {
       student_name: 'Aarav Pratap Singh Sandhu', section: '10TH A', class: '10TH', period: 'Marks added 4 Dec 2026 – 17 Dec 2026',
-      marks: long, total: '368', max: '480', percent: '76.7', rank_line: 'x'.repeat(400),
+      marks: long, total: '368', max: '480', percent: '76.7', rank_text: 'x'.repeat(400), month_text: 'y'.repeat(400),
     });
     assert.ok(filledLength(def.body, params) <= MAX_BODY, `${name}: ${filledLength(def.body, params)}`);
-    assert.ok(params[3].endsWith('…') && params[3].length > 300, `${name}: marks kept as long as fits`);
-    assert.ok(params[5].length <= 160, `${name}: remark capped`);
+    assert.ok(params[3].endsWith('…') && params[3].length > 250, `${name}: marks kept as long as fits`);
+    assert.ok(params[5].length <= 200 && params[6].length <= 160, `${name}: rank and monthly lines capped`);
   }
   const fee = TEMPLATES.gcm_fee_reminder;
   const fp = fillParams(fee, { amount: '₹6,000', student_name: 'Aarav', class: '5TH', fee_list: 'Tuition ₹100; '.repeat(200), due_date: '10 Dec 2026' });
@@ -83,7 +96,7 @@ test('every template fits within 1024 characters even when each slot is filled t
 
 test('a student with no class on record reads "class not on record", never "class class"', () => {
   const vars = { student_name: 'Aarav Sharma', section: '', class: '', period: '', marks: '• Maths: 18/20', total: '18', max: '20', percent: '90', rank_line: '' };
-  for (const name of ['gcm_marks_update', 'gcm_birthday_wish']) {
+  for (const name of ['gcm_marks_report', 'gcm_birthday_wish']) {
     const text = previewText(TEMPLATES[name], fillParams(TEMPLATES[name], vars));
     assert.ok(text.includes('Aarav Sharma, class not on record.'), name);
     assert.ok(!/class class/.test(text), name);

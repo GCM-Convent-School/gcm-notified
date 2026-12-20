@@ -36,10 +36,10 @@ export interface AppSettings {
   // (0 = never) and they go out at the pace of the `speed` preset, so a backlog never leaves in one burst
   api: { perMinute: number; expireMinutes: number; speed: 'urgent' | 'normal' | 'safe' };
   oneClick: { marks: { template: string }; fees: { template: string } };
-  marksReport: MarksReportSettings;    // Daily Marks Report + the marks statement used by manual marks
+  marksReport: MarksReportSettings;    // rank rules + lines for all marks messages, and the manual marks message (the Daily report is gone)
   feesReport: FeesReportSettings;      // scheduled fee reminders (message: oneClick.fees.template, shared with manual fees)
   birthdays: BirthdaySettings;         // birthday wishes to both parents, early in the morning of the birthday
-  marksWeekly: MarksWeeklySettings;    // Weekly Marks Report: one statement per student for the whole week
+  marksWeekly: MarksWeeklySettings;    // the old Weekly Marks Report (removed — batch schedules replace it); kept so saved settings still read
   inbox: InboxSettings;                // parents' WhatsApp replies: alerts, quick replies, automatic answers
   engines: Engines;                    // which engine sends each Special notification: WAHA (our numbers) or Meta Cloud API (approved templates)
   queue: QueueSettings;                // campaign messages that waited too long are dropped instead of sent late (API: api.expireMinutes)
@@ -72,10 +72,10 @@ export const DEFAULT_INBOX: InboxSettings = {
 };
 
 export type Engine = 'waha' | 'meta';
-export interface Engines { marks_daily: Engine; marks_weekly: Engine; marks_batch: Engine; marks_manual: Engine; fees: Engine; birthday: Engine }
-export const DEFAULT_ENGINES: Engines = { marks_daily: 'waha', marks_weekly: 'waha', marks_batch: 'waha', marks_manual: 'waha', fees: 'waha', birthday: 'waha' };
+export interface Engines { marks_batch: Engine; marks_manual: Engine; fees: Engine; birthday: Engine }
+export const DEFAULT_ENGINES: Engines = { marks_batch: 'waha', marks_manual: 'waha', fees: 'waha', birthday: 'waha' };
 
-/** Weekly Marks Report: on `day` at `time`, every result added since the last weekly run (at most the last 7 days). */
+/** The removed Weekly Marks Report's settings (no longer used). */
 export interface MarksWeeklySettings {
   enabled: boolean;
   day: number;                         // 0 = Sunday
@@ -84,7 +84,7 @@ export interface MarksWeeklySettings {
   template: string;
 }
 
-/** Daily Marks Report: runs at `time` on `days`, sends every result added since the last successful run. */
+/** Marks messages: the rank rules and lines (all marks messages) and the manual marks message. The time/day fields belonged to the removed Daily Marks Report. */
 export interface MarksReportSettings {
   enabled: boolean;
   time: string;                        // HH:MM, app timezone
@@ -153,6 +153,21 @@ Enjoy your day! 🎂`,
 ];
 
 export const STATEMENT_TEMPLATE = `Dear Parent,
+
+*{{student_name}}* ({{section}}) — {{period}}:
+
+{{marks}}
+
+*Total: {{total}} / {{max}} ({{percent}}%)*
+{{rank_line}}
+{{monthly_line}}
+
+📄 Full score card: {{scorecard_link}}
+
+— GCM Convent School`;
+
+/** The manual marks message before subject-wise marks and the score card: still on it → the new default. */
+const OLD_STATEMENT_TEMPLATE = `Dear Parent,
 
 *{{student_name}}* ({{section}}) — {{period}}:
 
@@ -337,14 +352,14 @@ const clamp = (v: unknown, lo: number, hi: number, d: number) => Math.max(lo, Ma
 export function cleanMarksReport(m: any): MarksReportSettings {
   const time = /^([01]?\d|2[0-3]):[0-5]\d$/.test(String(m?.time)) ? String(m.time).padStart(5, '0') : '19:00';
   const days = [...new Set((Array.isArray(m?.days) ? m.days : []).map(Number).filter((d: number) => d >= 0 && d <= 6))].sort() as number[];
-  if (m?.enabled && !days.length) throw new BadRequestException('Daily Marks Report: pick at least one day');
-  const template = String(m?.template ?? '').trim() || STATEMENT_TEMPLATE;
+  const raw = String(m?.template ?? '').trim();
+  const template = !raw || raw === OLD_STATEMENT_TEMPLATE ? STATEMENT_TEMPLATE : raw;
   const lines = { rankLine: String(m?.lines?.rankLine ?? '').trim() || DEFAULT_LINES.rankLine, bottomLine: String(m?.lines?.bottomLine ?? '').trim() || DEFAULT_LINES.bottomLine };
   for (const [what, t] of [['message', template], ['rank line', lines.rankLine], ['note', lines.bottomLine]]) {
-    try { checkTemplate(t); } catch (e) { throw new BadRequestException(`Daily Marks Report ${what}: ${(e as Error).message}`); }
+    try { checkTemplate(t); } catch (e) { throw new BadRequestException(`Marks ${what}: ${(e as Error).message}`); }
   }
   return {
-    enabled: !!m?.enabled, time, days, skipHolidays: m?.skipHolidays !== false,
+    enabled: false, time, days, skipHolidays: m?.skipHolidays !== false,
     startFrom: /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(String(m?.startFrom)) ? String(m.startFrom).slice(0, 19) : '',
     rules: {
       minRanked: clamp(m?.rules?.minRanked, 2, 100, DEFAULT_RULES.minRanked),

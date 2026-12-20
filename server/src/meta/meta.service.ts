@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, ForbiddenException, Get, Header, HttpCode, Injectable, Logger, OnModuleDestroy, Param, Post, Put, Query, Req } from '@nestjs/common';
+import { BadRequestException, Body, Controller, ForbiddenException, Get, Header, HttpCode, Injectable, Logger, OnApplicationBootstrap, OnModuleDestroy, Param, Post, Put, Query, Req } from '@nestjs/common';
 import { Interval } from '@nestjs/schedule';
 import type { Request } from 'express';
 import { createHmac, timingSafeEqual } from 'crypto';
@@ -10,13 +10,13 @@ import { SenderService } from '../sender/sender.service';
 import { AlertsService } from '../alerts/alerts.service';
 import { inQuietHours } from '../common/time';
 import { maskPhone } from '../common/phone';
-import { createPayload, TEMPLATE_FOR, TEMPLATES, USE_LABEL, USES, Use } from './templates';
+import { createPayload, publicBase, TEMPLATE_FOR, TEMPLATES, USE_LABEL, USES, Use } from './templates';
 
 interface MetaConfig {
   phone_number_id: string; waba_id: string; access_token: string; app_secret: string; verify_token: string; api_version: string; per_second: number;
 }
 export interface MetaTemplateRef { name: string; language: string; use: Use }
-interface Queued { id: number; phone: string | null; chat_id: string; body: string; campaign_id: number | null; ignore_opt_out: boolean; template: { name: string; language: string; params: string[] } }
+interface Queued { id: number; phone: string | null; chat_id: string; body: string; campaign_id: number | null; ignore_opt_out: boolean; template: { name: string; language: string; params: string[]; button?: string } }
 
 /** Lets the Inbox hear about incoming messages and receipts without a circular dependency. */
 export interface MetaNumber {
@@ -52,7 +52,7 @@ const STATUS_RANK: Record<string, number> = { queued: 0, sending: 1, sent: 2, de
  * Credentials live in the meta_config row and never go to the browser.
  */
 @Injectable()
-export class MetaService implements OnModuleDestroy {
+export class MetaService implements OnModuleDestroy, OnApplicationBootstrap {
   private readonly log = new Logger('Meta');
   private busy = false;
   private stopping = false;
@@ -63,6 +63,11 @@ export class MetaService implements OnModuleDestroy {
   constructor(private readonly db: Db, private readonly settings: SettingsService, private readonly sender: SenderService, private readonly alerts: AlertsService) {}
 
   onModuleDestroy() { this.stopping = true; }
+
+  /** A minute after start-up (not during it): submit any template Meta does not have yet. */
+  onApplicationBootstrap() {
+    setTimeout(() => this.autoSubmit().catch((e) => this.log.warn(`Template auto-submit: ${(e as Error).message}`)), 60_000).unref();
+  }
 
   private async cfg(): Promise<MetaConfig> {
     return (await this.db.one<MetaConfig>('select * from meta_config where id=1'))!;
@@ -160,6 +165,9 @@ export class MetaService implements OnModuleDestroy {
     const now = await this.cfg();
     if (now.waba_id && now.access_token) await this.refreshNumbers().catch((e) => this.log.warn(`Numbers not read: ${(e as Error).message}`));
     else if (now.phone_number_id) await this.db.query('insert into meta_numbers(phone_number_id) values ($1) on conflict do nothing', [now.phone_number_id]);
+    // Newly connected: send our templates for approval in the background
+    this.submitTried.clear();
+    void this.autoSubmit().catch((e) => this.log.warn(`Template auto-submit: ${(e as Error).message}`));
     return this.publicConfig();
   }
 
@@ -186,6 +194,7 @@ export class MetaService implements OnModuleDestroy {
         name: d.name, language: d.language, category: d.category, body: d.body, footer: d.footer ?? '', note: d.note ?? '',
         params: d.params.map((p, i) => ({ n: i + 1, expr: p.expr, example: p.example })),
         uses: USES.filter((u) => TEMPLATE_FOR[u] === d.name).map((u) => USE_LABEL[u]),
+        button: d.button ? { text: d.button.text, url: `${publicBase()}${d.button.path}{{1}}`, example: d.button.param.example } : null,
         status: r?.status ?? 'NOT_SUBMITTED', metaCategory: r?.category ?? null, reason: r?.reason ?? null, checkedAt: r?.checked_at ?? null,
       };
     });
@@ -206,7 +215,7 @@ export class MetaService implements OnModuleDestroy {
   async approved(): Promise<{ name: string; language: string; category: string | null; body: string | null; params: number | null }[]> {
     const rows = await this.db.query<{ name: string; language: string; category: string | null; body: string | null; param_count: number | null }>(
       `select name, language, category, body, param_count from meta_templates where status='APPROVED' order by name, language`);
-    return rows.map((r) => {
+    return rows.filter((r) => !TEMPLATES[r.name]?.button).map((r) => {
       const def = TEMPLATES[r.name];
       return { name: r.name, language: r.language, category: r.category, body: r.body ?? def?.body ?? null, params: r.param_count ?? def?.params.length ?? null };
     });
@@ -252,12 +261,37 @@ export class MetaService implements OnModuleDestroy {
     return this.templates();
   }
 
+  private readonly submitTried = new Map<string, number>();   // template → when it was last sent in automatically
+
+  /**
+   * Every 30 minutes: reads the templates' approval status from Meta, and submits any of ours that Meta does
+   * not have yet (new, or deleted in WhatsApp Manager) — nobody has to click Submit. A refusal is retried after
+   * 6 hours; a rejected template is left alone (it needs a change, not the same text again).
+   */
   @Interval(30 * 60_000)
   async autoSync() {
+    await this.autoSubmit().catch((e) => this.log.warn(`Template sync: ${(e as Error).message}`));
+  }
+
+  async autoSubmit() {
     const c = await this.cfg().catch(() => null);
     if (!c || !this.ready(c)) return;
-    const pending = await this.db.one(`select 1 from meta_templates where status in ('PENDING','IN_APPEAL')`);
-    if (pending) await this.sync().catch((e) => this.log.warn(`Template sync: ${(e as Error).message}`));
+    await this.sync();
+    const have = new Set((await this.db.query<{ name: string; language: string }>('select name, language from meta_templates')).map((r) => `${r.name}|${r.language}`));
+    const base = publicBase();
+    const liveSite = base.startsWith('https://') && !/localhost|127\.0\.0\.1|\[::1\]/.test(base);
+    for (const def of Object.values(TEMPLATES)) {
+      if (have.has(`${def.name}|${def.language}`)) continue;
+      if (def.button && !liveSite) continue;   // a link button must point at the live dashboard, never a test address
+      if (Date.now() - (this.submitTried.get(def.name) ?? 0) < 6 * 3600_000) continue;
+      this.submitTried.set(def.name, Date.now());
+      try {
+        await this.submit(def.name);
+        this.log.log(`Template ${def.name} submitted to Meta for approval`);
+      } catch (e) {
+        await this.db.event('settings', `Meta template "${def.name}" could not be submitted automatically — ${(e as Error).message}. Tried again in 6 hours.`, 'warn');
+      }
+    }
   }
 
   // ---------- engine switch ----------
@@ -354,7 +388,11 @@ export class MetaService implements OnModuleDestroy {
           messaging_product: 'whatsapp', recipient_type: 'individual', to, type: 'template',
           template: {
             name: m.template.name, language: { code: m.template.language },
-            components: m.template.params.length ? [{ type: 'body', parameters: m.template.params.map((text) => ({ type: 'text', text })) }] : [],
+            components: [
+              ...(m.template.params.length ? [{ type: 'body', parameters: m.template.params.map((text) => ({ type: 'text', text })) }] : []),
+              // The link button's last part (the score card code)
+              ...(m.template.button ? [{ type: 'button', sub_type: 'url', index: '0', parameters: [{ type: 'text', text: m.template.button }] }] : []),
+            ],
           },
         },
       });

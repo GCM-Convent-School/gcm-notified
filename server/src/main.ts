@@ -1,5 +1,5 @@
 import 'reflect-metadata';
-import { Logger } from '@nestjs/common';
+import { Logger, RequestMethod } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { NestExpressApplication } from '@nestjs/platform-express';
 import cookieParser from 'cookie-parser';
@@ -15,7 +15,8 @@ async function bootstrap() {
   app.set('trust proxy', 1);
   app.use(cookieParser());
   app.useBodyParser('json', { limit: '8mb' });   // room for a 5 MB base64 image on the public API
-  app.setGlobalPrefix('api');
+  // Everything is under /api except the parents' score card page, /s/<code>
+  app.setGlobalPrefix('api', { exclude: [{ path: 's/:token', method: RequestMethod.GET }] });
   app.enableShutdownHooks();
 
   // Security headers
@@ -38,7 +39,7 @@ async function bootstrap() {
       },
     });
     app.use((req: Request, res: Response, next: NextFunction) => {
-      if (req.method !== 'GET' || req.path.startsWith('/api')) return next();
+      if (req.method !== 'GET' || req.path.startsWith('/api') || req.path.startsWith('/s/')) return next();
       if (req.path.startsWith('/assets/')) return res.status(404).end();   // an old file after a redeploy: don't answer with the page
       res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(join(web, 'index.html'));
