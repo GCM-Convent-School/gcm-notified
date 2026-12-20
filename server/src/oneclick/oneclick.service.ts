@@ -235,6 +235,10 @@ export class OneClickService {
                 0, 0, 0, 0, 0, 0, started_at, 'marks', not manual, summary
          from marks_weekly_runs where campaign_id is null
          union all
+         select 'run', r.id, null, 'Batch: ' || s.name, case when r.ok then 'nothing to send' when r.ok is null then 'running' else 'failed' end,
+                0, 0, 0, 0, 0, 0, r.started_at, s.kind, not r.manual, r.summary
+         from schedule_runs r join notification_schedules s on s.id = r.schedule_id where r.campaign_id is null
+         union all
          select 'run', id, null, 'Fee reminders', case when ok then 'nothing to send' when ok is null then 'running' else 'failed' end,
                 0, 0, 0, 0, 0, 0, started_at, 'fees', true, summary
          from fees_runs where campaign_id is null

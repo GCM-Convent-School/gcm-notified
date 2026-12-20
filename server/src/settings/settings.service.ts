@@ -46,8 +46,8 @@ export interface AppSettings {
 }
 
 export type Engine = 'waha' | 'meta';
-export interface Engines { marks_daily: Engine; marks_weekly: Engine; marks_manual: Engine; fees: Engine; birthday: Engine }
-export const DEFAULT_ENGINES: Engines = { marks_daily: 'waha', marks_weekly: 'waha', marks_manual: 'waha', fees: 'waha', birthday: 'waha' };
+export interface Engines { marks_daily: Engine; marks_weekly: Engine; marks_batch: Engine; marks_manual: Engine; fees: Engine; birthday: Engine }
+export const DEFAULT_ENGINES: Engines = { marks_daily: 'waha', marks_weekly: 'waha', marks_batch: 'waha', marks_manual: 'waha', fees: 'waha', birthday: 'waha' };
 
 /** Weekly Marks Report: on `day` at `time`, every result added since the last weekly run (at most the last 7 days). */
 export interface MarksWeeklySettings {

@@ -5,10 +5,10 @@ import { renderMessage } from '../campaigns/render';
 // Settings → Meta Cloud API, and once Meta approves it the notification can switch to the Meta engine.
 // Text stays factual and about the parent's own child (no offers, no promotion) so marks and fees qualify as UTILITY.
 
-export type Use = 'marks_daily' | 'marks_weekly' | 'marks_manual' | 'fees' | 'birthday';
-export const USES: Use[] = ['marks_daily', 'marks_weekly', 'marks_manual', 'fees', 'birthday'];
+export type Use = 'marks_daily' | 'marks_weekly' | 'marks_batch' | 'marks_manual' | 'fees' | 'birthday';
+export const USES: Use[] = ['marks_daily', 'marks_weekly', 'marks_batch', 'marks_manual', 'fees', 'birthday'];
 export const USE_LABEL: Record<Use, string> = {
-  marks_daily: 'Daily Marks Report', marks_weekly: 'Weekly Marks Report', marks_manual: 'Marks (manual)', fees: 'Fee reminders', birthday: 'Birthday wishes',
+  marks_daily: 'Daily Marks Report', marks_weekly: 'Weekly Marks Report', marks_batch: 'Batch marks summaries', marks_manual: 'Marks (manual)', fees: 'Fee reminders', birthday: 'Birthday wishes',
 };
 
 export interface Param {
@@ -43,6 +43,12 @@ export const TEMPLATES: Record<string, TemplateDef> = {
     body: 'Dear Parent,\n\nWeekly marks summary for {{1}} ({{2}})\nWeek: {{3}}\n{{4}}\n\nTotal this week: {{5}}\n{{6}}\n\nPlease contact the class teacher for any query.',
     footer: 'GCM Convent School', params: MARKS_PARAMS.map((p, i) => (i === 2 ? { ...p, example: '7 Dec 2026 – 13 Dec 2026', fallback: 'this week' } : p)),
   },
+  // Batch schedules run weekly, every N days or monthly, so the wording names no period length
+  gcm_marks_summary: {
+    name: 'gcm_marks_summary', language: 'en', category: 'UTILITY',
+    body: 'Dear Parent,\n\nMarks summary for {{1}} ({{2}})\nPeriod: {{3}}\n{{4}}\n\nTotal: {{5}}\n{{6}}\n\nPlease contact the class teacher for any query.',
+    footer: 'GCM Convent School', params: MARKS_PARAMS.map((p, i) => (i === 2 ? { ...p, example: '4 Dec 2026 – 17 Dec 2026', fallback: 'since the last summary' } : p)),
+  },
   gcm_fee_reminder: {
     name: 'gcm_fee_reminder', language: 'en', category: 'UTILITY',
     body: 'Dear Parent,\n\nThis is a reminder that fees of {{1}} are pending for {{2}} ({{3}}).\nDetails: {{4}}\nEarliest due date: {{5}}\n\nPlease pay at the school office at the earliest. Kindly ignore this message if already paid.',
@@ -65,7 +71,7 @@ export const TEMPLATES: Record<string, TemplateDef> = {
 };
 
 export const TEMPLATE_FOR: Record<Use, string> = {
-  marks_daily: 'gcm_marks_update', marks_manual: 'gcm_marks_update', marks_weekly: 'gcm_marks_weekly', fees: 'gcm_fee_reminder', birthday: 'gcm_birthday_wish',
+  marks_daily: 'gcm_marks_update', marks_manual: 'gcm_marks_update', marks_weekly: 'gcm_marks_weekly', marks_batch: 'gcm_marks_summary', fees: 'gcm_fee_reminder', birthday: 'gcm_birthday_wish',
 };
 
 /**
