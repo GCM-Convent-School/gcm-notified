@@ -35,23 +35,23 @@ const MARKS_PARAMS: Param[] = [
 export const TEMPLATES: Record<string, TemplateDef> = {
   gcm_marks_update: {
     name: 'gcm_marks_update', language: 'en', category: 'UTILITY',
-    body: 'Dear Parent,\n\nMarks update for {{1}} ({{2}})\n{{3}}:\n{{4}}\n\nTotal: {{5}}\n{{6}}\n\nPlease contact the class teacher for any query.',
+    body: 'Dear Parent,\n\nThis is an academic update from the school for {{1}}, class {{2}}.\n\nUpdate: {{3}}\nMarks: {{4}}\nTotal: {{5}}\nRemarks: {{6}}\n\nPlease contact the class teacher if you have any question about these marks.',
     footer: 'GCM Convent School', params: MARKS_PARAMS,
   },
   gcm_marks_weekly: {
     name: 'gcm_marks_weekly', language: 'en', category: 'UTILITY',
-    body: 'Dear Parent,\n\nWeekly marks summary for {{1}} ({{2}})\nWeek: {{3}}\n{{4}}\n\nTotal this week: {{5}}\n{{6}}\n\nPlease contact the class teacher for any query.',
+    body: 'Dear Parent,\n\nThis is the weekly academic summary from the school for {{1}}, class {{2}}.\n\nWeek: {{3}}\nMarks: {{4}}\nTotal this week: {{5}}\nRemarks: {{6}}\n\nPlease contact the class teacher if you have any question about these marks.',
     footer: 'GCM Convent School', params: MARKS_PARAMS.map((p, i) => (i === 2 ? { ...p, example: '7 Dec 2026 – 13 Dec 2026', fallback: 'this week' } : p)),
   },
   // Batch schedules run weekly, every N days or monthly, so the wording names no period length
   gcm_marks_summary: {
     name: 'gcm_marks_summary', language: 'en', category: 'UTILITY',
-    body: 'Dear Parent,\n\nMarks summary for {{1}} ({{2}})\nPeriod: {{3}}\n{{4}}\n\nTotal: {{5}}\n{{6}}\n\nPlease contact the class teacher for any query.',
+    body: 'Dear Parent,\n\nThis is the marks summary from the school for {{1}}, class {{2}}.\n\nPeriod: {{3}}\nMarks: {{4}}\nTotal: {{5}}\nRemarks: {{6}}\n\nPlease contact the class teacher if you have any question about these marks.',
     footer: 'GCM Convent School', params: MARKS_PARAMS.map((p, i) => (i === 2 ? { ...p, example: '4 Dec 2026 – 17 Dec 2026', fallback: 'since the last summary' } : p)),
   },
   gcm_fee_reminder: {
     name: 'gcm_fee_reminder', language: 'en', category: 'UTILITY',
-    body: 'Dear Parent,\n\nThis is a reminder that fees of {{1}} are pending for {{2}} ({{3}}).\nDetails: {{4}}\nEarliest due date: {{5}}\n\nPlease pay at the school office at the earliest. Kindly ignore this message if already paid.',
+    body: 'Dear Parent,\n\nThis is a reminder that fees of {{1}} are pending for {{2}}, class {{3}}.\nDetails: {{4}}\nEarliest due date: {{5}}\n\nPlease pay at the school office at the earliest. Kindly ignore this message if already paid.',
     footer: 'GCM Convent School',
     params: [
       { expr: '{{amount}}', example: '₹6,000' },
@@ -65,7 +65,7 @@ export const TEMPLATES: Record<string, TemplateDef> = {
   // no promotion) it has the best chance as UTILITY; if Meta still re-classifies it, the status shows here.
   gcm_birthday_wish: {
     name: 'gcm_birthday_wish', language: 'en', category: 'UTILITY',
-    body: 'Dear Parent,\n\nAs per the school record, today is the birthday of {{1}} ({{2}}). The class teacher and the school send their best wishes for good health and a long, happy life.\n\nThis is an automated message from the school office.',
+    body: 'Dear Parent,\n\nAs per the school record, today is the birthday of {{1}}, class {{2}}. The class teacher and the school send their best wishes for good health and a long, happy life.\n\nThis is an automated message from the school office.',
     footer: 'GCM Convent School',
     params: [{ expr: '{{student_name}}', example: 'Aarav Sharma' }, { expr: '{{#if section}}{{section}}{{else}}{{class}}{{/if}}', example: '5TH A', fallback: 'class' }],
     note: 'Submitted as UTILITY with factual wording. Meta often counts any birthday greeting as MARKETING — if it is rejected or re-classified, keep birthdays on WAHA.',
