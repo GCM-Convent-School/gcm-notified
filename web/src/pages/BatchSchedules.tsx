@@ -39,7 +39,7 @@ const runResult = (r: LastRun) => r.ok === null ? <Badge tone="amber">running</B
 
 /**
  * Batch schedules: groups of classes, each with its own day(s) for the marks summary —
- * e.g. Primary every Friday, Class 9–10 every 14 days. One summary per student of everything marked since that batch's last run.
+ * e.g. Primary every Friday, Class 9–10 every 14 days. One summary per student of the tests approved in UpMark since that batch's last run.
  */
 export function BatchSchedules() {
   const toast = useToast();
@@ -62,10 +62,11 @@ export function BatchSchedules() {
     call(b.id, () => api.put(`/oneclick/schedules/${b.id}`, { enabled: on }), on ? `${b.name} is on` : `${b.name} is off — nothing more will be sent`);
   };
   const runNow = (b: Batch) => {
-    if (!confirm(`Send the marks summary for "${b.name}" now?\n\nIt covers marks added since this batch's last run. The next scheduled summary then starts from now, so nothing is sent twice.`)) return;
+    if (!confirm(`Send the marks summary for "${b.name}" now?\n\nIt covers tests approved in UpMark since this batch's last run. The next scheduled summary then starts from now, so nothing is sent twice.`)) return;
     setBusy(b.id);
-    api.post<RunSummary>(`/oneclick/schedules/${b.id}/run`)
-      .then((r) => toast(r.students ? `Sending for ${r.students} students (${r.messages} messages)` : 'No new marks for this batch'))
+    api.post<RunSummary & { started?: boolean }>(`/oneclick/schedules/${b.id}/run`)
+      .then((r) => toast(r.started ? 'Reading the marks from UpMark — this takes a few minutes for a big batch. It shows under Last runs when done.'
+        : r.students ? `Sending for ${r.students} students (${r.messages} messages)` : 'No newly approved marks for this batch'))
       .catch((e) => toast((e as Error).message, 'error'))
       .finally(() => { setBusy(null); st.reload(); });
   };
@@ -90,7 +91,7 @@ export function BatchSchedules() {
           </div>
           <p className="mt-1 text-sm text-slate-600">
             Group classes into batches, each with its own day for the marks summary — e.g. Primary every Friday, Class 9–10 every 14 days.
-            <b> Both parents</b> get one summary per student of everything marked since that batch's last run: subject-wise marks with ranks (the average when a
+            <b> Both parents</b> get one summary per student of the tests approved in UpMark since that batch's last run: subject-wise marks with ranks (the average when a
             subject had several tests), the class rank and how it moved since the period before, the monthly average and a link to the child's score card.
             A class can be in only one batch that is on.
           </p>
@@ -220,7 +221,7 @@ function BatchEditor({ draft, onChange, tree, defaultTemplate }: { draft: Draft;
         <div className="pt-6"><Toggle checked={draft.skipHolidays} onChange={(v) => set({ skipHolidays: v })} label="Skip school holidays" hint="A run on a holiday is skipped; its marks go in the next summary." /></div>
       </div>
       <p className="rounded-lg bg-slate-50 px-3 py-2 text-xs text-slate-600">
-        {whenText(r, draft.time)} — each summary covers the marks added since this batch's last run (at most 31 days).
+        {whenText(r, draft.time)} — each summary covers the tests approved in UpMark since this batch's last run (at most 31 days).
       </p>
 
       <Field label="Message (WAHA)" hint={<>Fields: <code>{'{{period}}'}</code> <code>{'{{marks}}'}</code> (subject-wise, with ranks) <code>{'{{total}}'}</code> <code>{'{{max}}'}</code> <code>{'{{percent}}'}</code> <code>{'{{rank_line}}'}</code> (class rank + movement) <code>{'{{monthly_line}}'}</code> <code>{'{{scorecard_link}}'}</code> <code>{'{{student_name}}'}</code> <code>{'{{section}}'}</code> <code>{'{{batch}}'}</code>. On the Meta Cloud API the approved template <code>gcm_marks_report</code> is sent instead, with a “View score card” button.</>}>

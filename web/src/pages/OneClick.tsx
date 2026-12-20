@@ -472,14 +472,14 @@ function Flow({ kind }: { kind: Kind }) {
         )}
         <div className="mt-4 flex flex-wrap items-center gap-3">
           <button className="btn-primary" disabled={fetching || (kind === 'marks' && !pick?.plans.length)} onClick={fetchNow}>
-            {fetching ? 'Fetching from Frappe…' : data ? '↻ Fetch again' : kind === 'marks' ? 'Prepare messages' : 'Fetch from Frappe'}
+            {fetching ? (kind === 'marks' ? 'Reading UpMark…' : 'Fetching from Frappe…') : data ? '↻ Fetch again' : kind === 'marks' ? 'Prepare messages' : 'Fetch from Frappe'}
           </button>
           {data && <span className="text-xs text-slate-500">Fetched {fmtDate(data.fetchedAt)} · {data.rows.length} students{data.total && <> · {data.total} outstanding</>}{data.notInApp > 0 && <> · {data.notInApp} not synced to the app yet</>}{data.alreadySent > 0 && <> · {data.alreadySent} results left out (already sent)</>}</span>}
         </div>
         {fetchError && (
           <div className="mt-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">
             {fetchError}
-            {fixHint && <p className="mt-1 text-xs text-red-600">This is a one-time permission in Frappe: Role Permission Manager → {kind === 'marks' ? 'Assessment Result' : 'Fees'} → give the API user's role <b>Read</b>.</p>}
+            {fixHint && kind === 'fees' && <p className="mt-1 text-xs text-red-600">This is a one-time permission in Frappe: Role Permission Manager → Fees → give the API user's role <b>Read</b>.</p>}
           </div>
         )}
       </Card>

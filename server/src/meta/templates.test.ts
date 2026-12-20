@@ -29,12 +29,12 @@ test('a marks report fills the template from the same variables as the WAHA mess
   const vars = {
     student_name: 'Aarav Sharma', section: '5TH A', class: '5TH', period: '7 Dec 2026 – 13 Dec 2026',
     marks: '• *Maths* – Weekly Test (10 Dec): 18/20 (90%) · rank 3 of 32\n• *Science* – average 16.5/20 (83%) over 2 tests', total: '51', max: '60', percent: '85',
-    rank_text: '', month_text: "84% (grade B) — ▲ up 6% from last month's 78%", scorecard_token: 'k3Jd8sLq0pXa2mNv7RtY4wZe',
+    rank_text: '', month_text: "84% (Excellent) — ▲ up 12% from last month's 72% (Average → Excellent)", scorecard_token: 'k3Jd8sLq0pXa2mNv7RtY4wZe',
   };
   const params = fillParams(def, vars);
   assert.deepEqual(params, ['Aarav Sharma', '5TH A', '7 Dec 2026 – 13 Dec 2026',
     '*Maths* – Weekly Test (10 Dec): 18/20 (90%) · rank 3 of 32; *Science* – average 16.5/20 (83%) over 2 tests', '51 / 60 (85%)',
-    'shared once the whole class has been marked', "84% (grade B) — ▲ up 6% from last month's 78%"]);
+    'shared once the whole class has been marked', "84% (Excellent) — ▲ up 12% from last month's 72% (Average → Excellent)"]);
   const button = fillButton(def, vars);
   assert.equal(button, 'k3Jd8sLq0pXa2mNv7RtY4wZe');
   const text = previewText(def, params, button);

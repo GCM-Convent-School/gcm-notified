@@ -122,7 +122,7 @@ export function MetaTab() {
       <Card title="Templates for approval" actions={<button className="btn-secondary" disabled={!!busy || !c.ready} onClick={sync}>{busy === 'sync' ? 'Checking…' : '↻ Check status'}</button>}>
         <p className="mb-4 text-sm text-slate-600">
           Meta only delivers pre-approved templates to parents who have not written first. Marks and fee templates are plain facts about the parent's own child,
-          so they are submitted as <b>UTILITY</b> (cheapest, can't be muted as marketing). The <code>{'{{1}}'}</code> slots are filled from the same Frappe data as the WAHA messages.
+          so they are submitted as <b>UTILITY</b> (cheapest, can't be muted as marketing). The <code>{'{{1}}'}</code> slots are filled from the same data (UpMark for marks, Frappe for fees and birthdays) as the WAHA messages.
         </p>
         <div className="space-y-4">
           {meta.templates.map((t) => (

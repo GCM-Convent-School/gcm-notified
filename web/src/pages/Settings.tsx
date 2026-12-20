@@ -6,6 +6,7 @@ import { MessageTypes } from './settings/MessageTypes';
 import { ApiTab } from './settings/ApiTab';
 import { MetaTab } from './settings/MetaTab';
 import { InboxTab } from './settings/InboxTab';
+import { UpmarkTab } from './settings/UpmarkTab';
 import { CallsTab, WaCheckTab } from './settings/NumbersTabs';
 
 const TABS = [
@@ -19,6 +20,7 @@ const TABS = [
   { key: 'api', label: 'API', hint: 'Send from other systems' },
   { key: 'meta', label: 'Meta Cloud API', hint: 'Official templates, engine switch' },
   { key: 'inbox', label: 'Inbox', hint: 'Replies, auto-answers, storage' },
+  { key: 'upmark', label: 'UpMark', hint: 'Marks, ranks, score cards' },
   { key: 'school', label: 'School system', hint: 'Frappe sync, status' },
 ] as const;
 type Tab = (typeof TABS)[number]['key'];
@@ -154,6 +156,7 @@ export default function Settings() {
       speed={s.api.speed ?? 'normal'} onSpeed={(v) => set('api.speed', v)} />,
     meta: <MetaTab />,
     inbox: <InboxTab v={s.inbox} set={set} adminPhone={s.alerts.adminPhone} />,
+    upmark: <UpmarkTab />,
     school: (
       <Stack>
         <Card title="Frappe sync">

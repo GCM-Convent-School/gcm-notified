@@ -8,8 +8,8 @@ import { CampaignsService } from '../campaigns/campaigns.service';
 import { checkTemplate } from '../campaigns/render';
 import { localDay } from '../campaigns/schedule';
 import type { Use } from '../meta/templates';
-import { frappeNow, testName, weekLabel } from './marks';
-import { MarksService } from './marks.service';
+import { appTimeToDate, frappeNow, weekLabel } from './marks';
+import { examName, MarksService, sectionName } from './marks.service';
 import { OneClickService } from './oneclick.service';
 import { batchWindow, cleanRecurrence, describe, dueAction, isHm, nextSlot, nextSlots, periodDays, previousSlot, Recurrence, Timing } from './recurrence';
 
@@ -273,28 +273,22 @@ export class SchedulesService implements OnApplicationBootstrap {
   }
 
   /**
-   * Marks: every result added in Frappe since the batch's last successful run (scheduled or "Run now"), for the
-   * batch's classes only — one statement per student, ranked on the period's total among the whole section.
+   * Marks: every test the admin approved in UpMark since the batch's last successful run (scheduled or "Run now"),
+   * for the batch's classes only — one statement per student, with UpMark's class-wide ranks.
    */
   private async runMarks(s: ScheduleRow, slot: Date | null): Promise<RunSummary> {
-    await this.marks.checkTimezone();
     const holidays = await this.campaigns.holidays();
     const t = timing(s);
     const now = frappeNow();
     const prev = previousSlot(t, slot ? new Date(slot.getTime() - 1) : new Date(), holidays);
     const last = await this.db.one<{ until: string }>(`select until from schedule_runs where schedule_id=$1 and ok and until is not null order by id desc limit 1`, [s.id]);
     const { since, until } = batchWindow(now, last?.until ?? null, prev ? frappeNow(prev) : null, periodDays(s.recurrence), s.enabled_at ? frappeNow(s.enabled_at) : null);
-    const items = await this.marks.withDates(await this.marks.results([['creation', '>', since], ['creation', '<=', until]]));
-    const plans = [...new Set(items.map((r) => r.assessment_plan))];
-    const cohort = plans.length ? await this.marks.withDates(await this.marks.resultsOfPlans(plans)) : [];
-    const period = weekLabel(since, until);
-    // Only students of this batch's classes; the class rank is compared with the period before this one
-    const { students, data } = await this.marks.statements(items, cohort, period, s.group_ids, { since, until });
+    // Tests the admin approved in UpMark since the last run, for this batch's classes only
+    const { exams, data, period } = await this.marks.forWindow(appTimeToDate(since), appTimeToDate(until), weekLabel(since, until), s.group_ids);
     for (const v of data.values()) v.vars.batch = s.name;
-    const sections = new Set(students.map((st) => st.section ?? ''));
     const base: RunSummary = {
       since, until, period, manual: !slot, students: data.size, campaignId: null, messages: 0,
-      tests: [...new Set(items.filter((r) => sections.has(r.student_group ?? '')).map((r) => `${testName(r)} (${r.student_group ?? ''})`))].sort(),
+      tests: [...new Set(exams.map((e) => `${examName(e)} (${sectionName(e)})`))].sort(),
     };
     if (!data.size) return base;
     const def = KINDS[s.kind];
@@ -315,5 +309,15 @@ export class SchedulesController {
   @Post() create(@Body() b: ScheduleInput) { return this.svc.save(null, b); }
   @Put(':id') update(@Param('id', ParseIntPipe) id: number, @Body() b: ScheduleInput) { return this.svc.save(id, b); }
   @Delete(':id') remove(@Param('id', ParseIntPipe) id: number) { return this.svc.remove(id); }
-  @Post(':id/run') run(@Param('id', ParseIntPipe) id: number) { return this.svc.run(id, null); }
+  /**
+   * Run now. A big batch reads UpMark for every child and can take minutes: after 20 seconds the answer is
+   * { started: true } and the run carries on (the batch shows "Sending…"; failures still raise an alert).
+   */
+  @Post(':id/run') async run(@Param('id', ParseIntPipe) id: number) {
+    const job = this.svc.run(id, null);
+    const r = await Promise.race([job.then((x) => ({ done: true as const, x })), new Promise<{ done: false }>((ok) => setTimeout(() => ok({ done: false }), 20_000))]);
+    if (r.done) return r.x;
+    job.catch(() => undefined);
+    return { started: true };
+  }
 }

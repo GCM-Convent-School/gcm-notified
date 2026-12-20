@@ -28,6 +28,7 @@ import { WaCheckService } from './contacts/wa-check.service';
 import { OneClickController, OneClickService } from './oneclick/oneclick.service';
 import { MarksService, MarksSettingsController } from './oneclick/marks.service';
 import { ScorecardController, ScorecardService } from './oneclick/scorecard.service';
+import { UpmarkController, UpmarkService } from './upmark/upmark.service';
 import { FeesReportController, FeesReportService } from './oneclick/fees-report.service';
 import { SchedulesController, SchedulesService } from './oneclick/schedules.service';
 
@@ -35,12 +36,12 @@ import { SchedulesController, SchedulesService } from './oneclick/schedules.serv
   imports: [ScheduleModule.forRoot()],
   controllers: [
     AuthController, SettingsController, NumbersController, ContactsController, MediaController,
-    CampaignsController, TemplatesController, WebhooksController, PublicApiController, ApiKeysController, OneClickController, MarksSettingsController, ScorecardController, FeesReportController, BirthdayController, QueueController, MetaController, MetaWebhookController, InboxController, SchedulesController,
+    CampaignsController, TemplatesController, WebhooksController, PublicApiController, ApiKeysController, OneClickController, MarksSettingsController, ScorecardController, UpmarkController, FeesReportController, BirthdayController, QueueController, MetaController, MetaWebhookController, InboxController, SchedulesController,
   ],
   providers: [
     { provide: APP_GUARD, useClass: AuthGuard },
     Db, WahaClient, SettingsService, AlertsService, NumbersService, FrappeSyncService, PeopleService, CampaignsService, SchedulerService, SenderService,
-    ApiService, ApiMediaService, WaCheckService, OneClickService, MarksService, ScorecardService, FeesReportService, BirthdayService, QueueService, MetaService, InboxService, SchedulesService,
+    ApiService, ApiMediaService, WaCheckService, OneClickService, MarksService, ScorecardService, UpmarkService, FeesReportService, BirthdayService, QueueService, MetaService, InboxService, SchedulesService,
   ],
 })
 export class AppModule {}

@@ -70,7 +70,7 @@ const today = () => new Date().toLocaleDateString('en-CA');
 interface Test { plan: string; heldOn: string | null; name: string; course: string; type: string; class: string; section: string; results: number; size: number; sent: number; addedFrom: string; addedTo: string }
 export interface MarksPick { plans: string[]; includeSent: boolean; from: string; to: string; dateField: 'added' | 'held'; groupIds: number[] }
 
-/** Classes → dates (marks added / test held) → test types → tick tests. */
+/** Classes → dates (approved in UpMark / test held) → test types → tick approved tests. */
 export function MarksPicker({ tree, minPct, onChange }: { tree: GroupNode[]; minPct: number; onChange: (p: MarksPick) => void }) {
   const [groupIds, setGroupIds] = useState<number[]>([]);
   const [from, setFrom] = useState(today());
@@ -108,16 +108,16 @@ export function MarksPicker({ tree, minPct, onChange }: { tree: GroupNode[]; min
         <div>
           <span className="label">Dates mean</span>
           <div className="flex gap-1 rounded-lg bg-slate-100 p-1 text-sm">
-            {([['added', 'Marks added'], ['held', 'Test held']] as const).map(([k, l]) => (
+            {([['added', 'Approved'], ['held', 'Test held']] as const).map(([k, l]) => (
               <button key={k} type="button" onClick={() => setDateField(k)} className={`flex-1 rounded-md px-2 py-1 ${dateField === k ? 'bg-white font-medium shadow-sm' : 'text-slate-600'}`}>{l}</button>))}
           </div>
         </div>
       </div>
-      <button className="btn-secondary" disabled={loading} onClick={find}>{loading ? 'Looking in Frappe…' : found ? '↻ Find tests again' : 'Find tests'}</button>
+      <button className="btn-secondary" disabled={loading} onClick={find}>{loading ? 'Looking in UpMark…' : found ? '↻ Find tests again' : 'Find tests'}</button>
       {error && <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">{error}
-        {error.includes('Assessment Plan') && <p className="mt-1 text-xs">"Test held" needs Frappe → Role Permission Manager → Assessment Plan → role <b>GCM Notified Reader</b> → <b>Read</b>. "Marks added" works without it.</p>}</div>}
+        {/API key|not connected/.test(error) && <p className="mt-1 text-xs">Settings → <a className="underline" href="/settings?tab=upmark">UpMark</a></p>}</div>}
 
-      {found && (!found.tests.length ? <p className="text-sm text-slate-500">No tests with marks for these dates and classes.</p> : (
+      {found && (!found.tests.length ? <p className="text-sm text-slate-500">No approved tests in UpMark for these dates and classes. Sheets still waiting for the admin's approval don't show here.</p> : (
         <div className="space-y-2">
           {found.types.length > 1 && (
             <div className="flex flex-wrap items-center gap-1.5">
@@ -127,11 +127,6 @@ export function MarksPicker({ tree, minPct, onChange }: { tree: GroupNode[]; min
                   className={`rounded-full px-3 py-1 text-xs ${types.has(t) ? 'bg-brand-600 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}`}>{t}</button>))}
             </div>
           )}
-          {!found.testDates && (
-            <p className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
-              Test dates are not shown: in Frappe, give the role <b>GCM Notified Reader</b> <b>Read</b> on <b>Assessment Plan</b> (Role Permission Manager). This also turns on "Test held".
-            </p>
-          )}
           <div className="flex items-center gap-2 text-xs">
             <span className="text-slate-500">{picked.length} of {shown.length} tests ticked</span>
             <button className="btn-ghost px-2 py-0.5 text-xs" onClick={() => setPlans(new Set([...plans, ...shown.map((t) => t.plan)]))}>Tick all</button>
@@ -139,13 +134,13 @@ export function MarksPicker({ tree, minPct, onChange }: { tree: GroupNode[]; min
           </div>
           <div className="max-h-72 overflow-auto rounded-lg border border-slate-100">
             <table className="table">
-              <thead className="sticky top-0 bg-white"><tr><th className="w-8" /><th>Test</th><th>Section</th>{found.testDates && <th>Test date</th>}<th>Marks entered</th><th>Added</th><th>Sent</th></tr></thead>
+              <thead className="sticky top-0 bg-white"><tr><th className="w-8" /><th>Test</th><th>Section</th>{found.testDates && <th>Test date</th>}<th>Marked</th><th>Approved</th><th>Sent</th></tr></thead>
               <tbody>{shown.map((t) => {
                 const partial = t.size > 0 && t.results * 100 < t.size * minPct;
                 return (
                   <tr key={t.plan} className="cursor-pointer" onClick={() => flip(t.plan)}>
                     <td><input type="checkbox" checked={plans.has(t.plan)} onChange={() => flip(t.plan)} onClick={(e) => e.stopPropagation()} aria-label={`Tick ${t.name}`} /></td>
-                    <td><div className="font-medium">{t.course || t.name}</div><div className="text-xs text-slate-500">{t.type}</div></td>
+                    <td><div className="font-medium">{t.name}</div><div className="text-xs text-slate-500">{t.type}</div></td>
                     <td className="text-xs">{t.section}</td>
                     {found.testDates && <td className="text-xs">{t.heldOn ?? '—'}</td>}
                     <td className="text-sm tabular-nums">{t.results}{t.size ? `/${t.size}` : ''} {partial && <Badge tone="amber">incomplete — no ranks</Badge>}</td>

@@ -2,27 +2,38 @@ import { BadRequestException, Body, Controller, Get, Injectable, Logger, Put } f
 import { randomBytes } from 'crypto';
 import { Db } from '../db/db.service';
 import { frappeConfigured } from '../config';
+import { addDays } from '../campaigns/schedule';
 import { FrappeAccessError, FrappeSyncService } from '../contacts/frappe-sync.service';
 import { SettingsService } from '../settings/settings.service';
 import { publicBase } from '../meta/templates';
 import { StudentRow } from '../campaigns/render';
-import { averages, buildStatements, gradeScale, Lines, periodLabel, Progress, rankGroups, RankRules, Result, shiftFrappeTime, sinceLabel, testName } from './marks';
+import { normAdm, UmExam, UmRanked, UpmarkService } from '../upmark/upmark.service';
+import { appTimeToDate, buildStatement, ClassFill, frappeNow, Lines, markKey, periodLabel, RankRules, sinceLabel, StudentMarks } from './marks';
 import { StudentVars } from './build';
 
-const FIELDS = ['name', 'student', 'student_name', 'assessment_plan', 'assessment_group', 'course', 'student_group', 'program',
-  'total_score', 'maximum_score', 'creation', 'amended_from', 'comment', 'grade'];
 const isDay = (s: unknown): s is string => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s);
+const dayDiff = (a: string, b: string) => Math.round((Date.parse(`${b}T00:00:00Z`) - Date.parse(`${a}T00:00:00Z`)) / 86_400_000);
+/** "Grade 8 A": how a test's class and section read in lists. */
+export const sectionName = (e: Pick<UmExam, 'class' | 'section'>) => [e.class, e.section].filter(Boolean).join(' ');
+/** "Maths – FA2 (Grade 8 A)" */
+export const examName = (e: UmExam) => `${e.subjects.join(', ')} – ${e.test || e.category}`;
 
 export interface TestFilter { from?: string; to?: string; dateField?: 'added' | 'held'; groupIds?: number[]; types?: string[] }
 export interface Statement extends StudentVars { results: { name: string; plan: string }[] }
 
-/** Frappe marks → statements for students in the app. Shared by manual marks and batch schedules. */
+/**
+ * Marks from UpMark → one statement per student in the app (matched on the admission number).
+ * Shared by manual marks and batch schedules. UpMark gives approved marks only.
+ */
 @Injectable()
 export class MarksService {
   private readonly log = new Logger('Marks');
+  private readonly examCache = new Map<number, UmExam>();
 
-  constructor(private readonly db: Db, private readonly frappe: FrappeSyncService, private readonly settings: SettingsService) {}
+  constructor(private readonly db: Db, private readonly frappe: FrappeSyncService, private readonly settings: SettingsService,
+    private readonly upmark: UpmarkService) {}
 
+  /** Frappe reads for fee reminders (marks come from UpMark). */
   async frappeGet<T>(doctype: string, fields: string[], filters?: unknown[]): Promise<T[]> {
     if (!frappeConfigured()) throw new BadRequestException('Frappe is not configured (FRAPPE_URL / FRAPPE_API_KEY / FRAPPE_API_SECRET)');
     try { return await this.frappe.get<T>(doctype, fields, filters); } catch (e) {
@@ -32,155 +43,112 @@ export class MarksService {
     }
   }
 
-  /** Submitted results matching extra Frappe filters. */
-  results(filters: unknown[]): Promise<Result[]> {
-    return this.frappeGet<Result>('Assessment Result', FIELDS, [['docstatus', '=', 1], ...filters]);
+  /** Approved tests from UpMark, remembered so a manual send can find the ones that were ticked. */
+  async exams(q: Parameters<UpmarkService['exams']>[0]): Promise<UmExam[]> {
+    const list = await this.upmark.exams(q);
+    for (const e of list) this.examCache.set(e.exam_id, e);
+    return list;
   }
 
-  /** Every submitted result of these tests (the ranking cohort), fetched in chunks. */
-  async resultsOfPlans(plans: string[]): Promise<Result[]> {
-    const out: Result[] = [];
-    for (let i = 0; i < plans.length; i += 100) out.push(...await this.results([['assessment_plan', 'in', plans.slice(i, i + 100)]]));
-    return out;
-  }
-
-  /**
-   * Test date per Assessment Plan, or null when the API user may not read Assessment Plan
-   * (then everything still works, just without test dates).
-   */
-  async planDates(plans: string[]): Promise<Map<string, string> | null> {
-    const out = new Map<string, string>();
-    try {
-      for (let i = 0; i < plans.length; i += 100) {
-        const rows = await this.frappe.get<{ name: string; schedule_date: string | null }>('Assessment Plan', ['name', 'schedule_date'], [['name', 'in', plans.slice(i, i + 100)]]);
-        for (const r of rows) if (r.schedule_date) out.set(r.name, r.schedule_date);
-      }
-      return out;
-    } catch (e) {
-      if (e instanceof FrappeAccessError) return null;
-      throw e;
-    }
-  }
-
-  /** Adds the test date to each result (when readable). */
-  async withDates(results: Result[]): Promise<Result[]> {
-    const dates = await this.planDates([...new Set(results.map((r) => r.assessment_plan))]);
-    return dates ? results.map((r) => ({ ...r, held_on: dates.get(r.assessment_plan) ?? null })) : results;
-  }
-
-  /** Stops early when Frappe's clock is not the app's: "added since" and "added on" would be off by hours. */
-  async checkTimezone() {
-    const tz = await this.frappe.timezone();
-    const app = process.env.APP_TIMEZONE || 'Asia/Kolkata';
-    if (tz !== app) throw new BadRequestException(`Frappe runs on ${tz} but the app is set to ${app} (APP_TIMEZONE) — marks dates would be wrong. Make them match.`);
-  }
-
-  /** Section (Frappe student group) → active students in the app. */
-  async sectionSizes(): Promise<Map<string, number>> {
-    const rows = await this.db.query<{ section: string; n: number }>(`select section, count(*)::int n from students where active and section is not null group by section`);
-    return new Map(rows.map((r) => [r.section, r.n]));
-  }
-
-  /** Sections inside the chosen classes/sections (empty = whole school). */
-  private async sectionsOf(groupIds: number[]): Promise<Set<string> | null> {
+  /** Admission numbers of active students in the chosen classes/sections of the app (null = whole school). */
+  private async admissionsOf(groupIds: number[]): Promise<Set<string> | null> {
     const ids = groupIds.map(Number).filter(Number.isFinite);
     if (!ids.length) return null;
-    const rows = await this.db.query<{ section: string }>(
-      `select distinct s.section from students s join contact_groups g on g.id = s.group_id
-       where s.active and s.section is not null and (g.id = any($1) or g.parent_id = any($1))`, [ids]);
-    return new Set(rows.map((r) => r.section));
+    const rows = await this.db.query<{ admission_no: string }>(
+      `select s.admission_no from students s join contact_groups g on g.id = s.group_id
+       where s.active and (g.id = any($1) or g.parent_id = any($1))`, [ids]);
+    return new Set(rows.map((r) => normAdm(r.admission_no)));
   }
 
-  private async resultsFor(f: TestFilter): Promise<Result[]> {
+  /** UpMark sections ("Grade 8|A") that hold students of the chosen app groups (null = all). */
+  private async sectionsOf(groupIds: number[]): Promise<Set<string> | null> {
+    const adms = await this.admissionsOf(groupIds);
+    if (!adms) return null;
+    return new Set((await this.upmark.students()).filter((s) => adms.has(normAdm(s.admission_no))).map((s) => `${s.class}|${s.section}`));
+  }
+
+  /** The tests matching the filters, for the manual picker: one row per approved test (a test belongs to one section). */
+  async tests(f: TestFilter) {
     const from = isDay(f.from) ? f.from : null, to = isDay(f.to) ? f.to : from;
     if (!from || !to) throw new BadRequestException('Choose the dates');
     if (to < from) throw new BadRequestException('The end date is before the start date');
-    if (f.dateField === 'held') {
-      const plans = await this.frappeGet<{ name: string }>('Assessment Plan', ['name'], [['docstatus', '=', 1], ['schedule_date', 'between', [from, to]]]);
-      return plans.length ? this.resultsOfPlans(plans.map((p) => p.name)) : [];
-    }
-    return this.results([['creation', 'between', [`${from} 00:00:00`, `${to} 23:59:59.999999`]]]);
-  }
-
-  /** The tests matching the filters, for the picker: one row per test (a test belongs to one section). */
-  async tests(f: TestFilter) {
-    const [found, sections, sizes] = await Promise.all([this.resultsFor(f), this.sectionsOf(f.groupIds ?? []), this.sectionSizes()]);
-    const inClasses = found.filter((r) => !sections || sections.has(r.student_group ?? ''));
-    const types = [...new Set(inClasses.map((r) => r.assessment_group).filter(Boolean) as string[])].sort();
+    // "held": the test's own date; "added": when the admin approved it (UpMark has no other "added" time)
+    const found = f.dateField === 'held'
+      ? await this.exams({ from, to })
+      : (await this.exams({ approved_since: appTimeToDate(`${from} 00:00:00`).toISOString() }))
+        .filter((e) => localDay(e.approved_at) >= from && localDay(e.approved_at) <= to);
+    const [sections, roster] = await Promise.all([this.sectionsOf(f.groupIds ?? []), this.upmark.students()]);
+    const inClasses = found.filter((e) => !sections || sections.has(`${e.class}|${e.section}`));
+    const types = [...new Set(inClasses.map((e) => e.category).filter(Boolean))].sort();
     const want = new Set(f.types ?? []);
-    const plans = [...new Set(inClasses.filter((r) => !want.size || want.has(r.assessment_group ?? '')).map((r) => r.assessment_plan))];
-    // Counts use the whole test, not only the part that falls inside the dates
-    const all = await this.resultsOfPlans(plans);
-    const dates = await this.planDates(plans);
+    const picked = inClasses.filter((e) => !want.size || want.has(e.category));
+    const size = new Map<string, number>();
+    for (const s of roster) size.set(`${s.class}|${s.section}`, (size.get(`${s.class}|${s.section}`) ?? 0) + 1);
+    const plans = picked.map((e) => String(e.exam_id));
     const sent = new Map((await this.db.query<{ plan: string; n: number }>(
-      `select plan, count(*)::int n from marks_sent where plan = any($1) group by plan`, [plans])).map((r) => [r.plan, r.n]));
-    const by = new Map<string, Result[]>();
-    for (const r of all) by.set(r.assessment_plan, [...(by.get(r.assessment_plan) ?? []), r]);
-    const tests = [...by.entries()].map(([plan, list]) => {
-      const first = list[0];
-      const added = list.map((r) => r.creation).sort();
-      return {
-        plan, name: testName(first), course: first.course ?? '', type: first.assessment_group ?? '', class: first.program ?? '', section: first.student_group ?? '',
-        heldOn: dates?.get(plan) ?? null, results: list.length, size: sizes.get(first.student_group ?? '') ?? 0, sent: sent.get(plan) ?? 0,
-        addedFrom: added[0].slice(0, 10), addedTo: added[added.length - 1].slice(0, 10),
-      };
-    }).sort((a, b) => b.addedTo.localeCompare(a.addedTo) || a.section.localeCompare(b.section) || a.name.localeCompare(b.name));
-    return { tests, types, testDates: dates !== null };
+      `select plan, count(distinct student_id)::int n from marks_sent where plan = any($1) group by plan`, [plans])).map((r) => [r.plan, r.n]));
+    const tests = picked.map((e) => ({
+      plan: String(e.exam_id), name: examName(e), course: e.subjects.join(', '), type: e.category, class: e.class, section: sectionName(e),
+      heldOn: e.date, results: e.scored + e.absent, size: size.get(`${e.class}|${e.section}`) ?? 0, sent: sent.get(String(e.exam_id)) ?? 0,
+      addedFrom: localDay(e.approved_at), addedTo: localDay(e.approved_at),
+    })).sort((a, b) => b.addedTo.localeCompare(a.addedTo) || a.section.localeCompare(b.section) || a.name.localeCompare(b.name));
+    return { tests, types, testDates: true };
   }
 
   /**
-   * Statements for students in the app. `items` = what goes in the messages; `cohort` = every result of those tests (for ranks).
-   * Returns local student id → statement, plus how many Frappe students are not in the app.
+   * Statements for students in the app who have marks in `exams`. Ranks, subject ranks and the change since the
+   * period before come from UpMark for the test dates `from`–`to`; the monthly average for the 30 days to `to`.
+   * `skip` leaves out marks already sent (manual). Returns local student id → statement.
    */
-  async statements(items: Result[], cohort: Result[], period: string, groupIds: number[] = [], window?: { since: string; until: string }) {
+  async statements(exams: UmExam[], from: string, to: string, period: string, groupIds: number[] = [], skip?: Set<string>) {
     const s = (await this.settings.get()).marksReport;
-    const sizes = await this.sectionSizes();
-    // Rank movement and the monthly average are extras: if Frappe can't give them, the marks still go out
-    const extra = items.length ? await this.progress(items, sizes, s.rules, window).catch((e) => { this.log.warn(`Progress not added: ${(e as Error).message}`); return null; }) : null;
-    const byFrappe = buildStatements({ items, cohort, sectionSizes: sizes, rules: s.rules, lines: s.lines, period, ...(extra ?? {}) });
-    const ids = groupIds.map(Number).filter(Number.isFinite);
-    const students = await this.db.query<StudentRow & { frappe_id: string }>(
-      `select s.* from students s join contact_groups g on g.id = s.group_id
-       where s.active and s.frappe_id = any($1) and (cardinality($2::int[]) = 0 or g.id = any($2) or g.parent_id = any($2))
-       order by s.program, s.section, s.student_name`, [[...byFrappe.keys()], ids]);
-    const plan = new Map(items.map((r) => [r.name, r.assessment_plan]));
-    const cards = await this.cardTokens(students.map((st) => st.id));
-    const data = new Map<number, Statement>();
-    for (const st of students) {
-      const v = byFrappe.get(st.frappe_id)!;
-      const token = cards.get(st.id) ?? '';
-      const vars = { ...v.vars, scorecard_token: token, scorecard_link: token ? `${publicBase()}/s/${token}` : '' };
-      data.set(st.id, { summary: v.summary, vars, results: v.results.map((name) => ({ name, plan: plan.get(name)! })) });
-    }
-    return { students, data, notInApp: ids.length ? 0 : byFrappe.size - students.length };
-  }
+    const examIds = new Set(exams.map((e) => e.exam_id));
+    const sections = new Set(exams.map((e) => `${e.class}|${e.section}`));
+    const adms = await this.admissionsOf(groupIds);
+    const pupils = (await this.upmark.students()).filter((p) => sections.has(`${p.class}|${p.section}`) && (!adms || adms.has(normAdm(p.admission_no))));
+    const app = await this.db.query<StudentRow & { frappe_id: string }>(
+      `select * from students where active and upper(trim(admission_no)) = any($1) order by program, section, student_name`, [pupils.map((p) => normAdm(p.admission_no))]);
+    const byAdm = new Map(app.map((st) => [normAdm(st.admission_no), st]));
+    const days = dayDiff(from, to) + 1;
+    const monthFrom = addDays(to, -29);
 
-  /**
-   * For each student in `items`: their class rank in the period just before this one (same length, at least
-   * a week — "since last week" for a weekly batch) and their average over the last 30 days and the 30 before.
-   * `window` is the period the statement covers; without one (manual marks) it is the days the marks were added.
-   */
-  async progress(items: Result[], sizes: Map<string, number>, rules: RankRules, window?: { since: string; until: string }) {
-    const added = items.map((r) => r.creation.slice(0, 19)).sort();
-    const until = window?.until ?? added[added.length - 1];
-    const since = window?.since ?? added[0];
-    const days = Math.max(7, (Date.parse(`${until.replace(' ', 'T')}Z`) - Date.parse(`${since.replace(' ', 'T')}Z`)) / 86_400_000);
-    const prevSince = shiftFrappeTime(since, -days);
-    const monthMid = shiftFrappeTime(until, -30), monthFrom = shiftFrappeTime(until, -60);
-    const sections = [...new Set(items.map((r) => r.student_group).filter(Boolean) as string[])];
-    const recent = await this.results([['creation', '>', prevSince < monthFrom ? prevSince : monthFrom], ['creation', '<=', until],
-      ...(sections.length && sections.length <= 100 ? [['student_group', 'in', sections]] : [])]);
-    // The previous period's rank: tests marked then, not ones still being marked in this period
-    const nowPlans = new Set(items.map((r) => r.assessment_plan));
-    const prevItems = recent.filter((r) => r.creation.slice(0, 19) > prevSince && r.creation.slice(0, 19) <= since && !nowPlans.has(r.assessment_plan));
-    const prevPlans = new Set(prevItems.map((r) => r.assessment_plan));
-    const before = rankGroups(prevItems, recent.filter((r) => prevPlans.has(r.assessment_plan)), sizes, rules);
-    const monthNow = averages(recent, monthMid, until), monthBefore = averages(recent, monthFrom, monthMid);
-    const progress = new Map<string, Progress>();
-    for (const st of new Set(items.map((r) => r.student))) {
-      progress.set(st, { before: before.get(`${st}|`), monthNow: monthNow.get(st), monthBefore: monthBefore.get(st) });
+    // Per class: everyone's rank for the period, and the 30-day averages (one call each)
+    const classes = [...new Set(pupils.map((p) => p.class))];
+    const ranks = new Map<string, UmRanked>(), months = new Map<string, UmRanked>(), fills = new Map<string, ClassFill>();
+    for (const cls of classes) {
+      const sum = await this.upmark.classSummary(cls, from, to);
+      fills.set(cls, { total: sum.overall.students_total, withData: sum.overall.students_with_data });
+      for (const r of sum.students) ranks.set(normAdm(r.admission_no), r);
+      // The monthly average is an extra: if UpMark can't give it, the marks still go out
+      try {
+        for (const r of (await this.upmark.classSummary(cls, monthFrom, to)).students) months.set(normAdm(r.admission_no), r);
+      } catch (e) { this.log.warn(`Monthly averages for ${cls} not added: ${(e as Error).message}`); }
     }
-    return { progress, gradeOf: gradeScale(recent), since: sinceLabel(days) };
+
+    const data = new Map<number, Statement>();
+    const students: (StudentRow & { frappe_id: string })[] = [];
+    const since = sinceLabel(days);
+    for (const p of pupils) {
+      const st = byAdm.get(normAdm(p.admission_no));
+      const overall = ranks.get(normAdm(p.admission_no));
+      if (!st || !overall || !overall.tests) continue;                 // not in the app, or nothing marked in the period
+      const marks = (await this.upmark.marks(p.admission_no, from, to))
+        .filter((m) => examIds.has(m.exam_id) && !skip?.has(markKey(normAdm(p.admission_no), m)));
+      if (!marks.length) continue;
+      const subjects = await this.upmark.subjects(p.admission_no, from, to);
+      const input: StudentMarks = { adm: normAdm(p.admission_no), name: p.name || st.student_name, class: p.class, marks, overall, subjects, month: months.get(normAdm(p.admission_no)) };
+      const built = buildStatement(input, { rules: s.rules, lines: s.lines, period, since, fill: fills.get(p.class) });
+      if (!built) continue;
+      students.push(st);
+      data.set(st.id, { summary: built.summary, vars: built.vars, results: built.results });
+    }
+    const cards = await this.cardTokens(students.map((st) => st.id));
+    for (const [id, v] of data) {
+      const token = cards.get(id) ?? '';
+      v.vars = { ...v.vars, scorecard_token: token, scorecard_link: token ? `${publicBase()}/s/${token}` : '' };
+    }
+    students.sort((a, b) => String(a.program ?? '').localeCompare(String(b.program ?? '')) || String(a.section ?? '').localeCompare(String(b.section ?? '')) || a.student_name.localeCompare(b.student_name));
+    return { students, data, notInApp: pupils.filter((p) => !byAdm.has(normAdm(p.admission_no)) && ranks.get(normAdm(p.admission_no))?.tests).length };
   }
 
   /** Each student's score card code (made once, then reused in every message): the link is PUBLIC_URL/s/<code>. */
@@ -197,18 +165,33 @@ export class MarksService {
     return found;
   }
 
-  /** Manual: chosen tests → statements (results already sent are left out unless `includeSent`). */
+  /** Manual: ticked tests → statements (marks already sent are left out unless `includeSent`). */
   async forTests(b: { plans?: string[]; includeSent?: boolean; groupIds?: number[] } & TestFilter) {
-    const plans = [...new Set((b.plans ?? []).map(String))];
-    if (!plans.length) throw new BadRequestException('Tick at least one test');
-    const cohort = await this.withDates(await this.resultsOfPlans(plans));
-    const sent = new Set((await this.db.query<{ result_name: string }>('select result_name from marks_sent where plan = any($1)', [plans])).map((r) => r.result_name));
-    const items = b.includeSent ? cohort : cohort.filter((r) => !sent.has(r.name));
-    // "Marks added": the dates the marks really went in, not the whole search range
-    const added = (items.length ? items : cohort).map((r) => r.creation.slice(0, 10)).sort();
-    const period = b.dateField === 'held' && isDay(b.from) ? periodLabel(b.from, isDay(b.to) ? b.to : b.from, 'held')
-      : added.length ? periodLabel(added[0], added[added.length - 1], 'added') : 'Marks';
-    return { ...(await this.statements(items, cohort, period, b.groupIds ?? [])), period, alreadySent: cohort.length - items.length };
+    const ids = [...new Set((b.plans ?? []).map(Number).filter(Number.isFinite))];
+    if (!ids.length) throw new BadRequestException('Tick at least one test');
+    if (ids.some((id) => !this.examCache.has(id))) await this.exams({});
+    const exams = ids.map((id) => this.examCache.get(id)).filter(Boolean) as UmExam[];
+    if (!exams.length) throw new BadRequestException('Those tests are no longer approved in UpMark — search again');
+    const dates = exams.map((e) => e.date).sort();
+    const from = dates[0], to = dates[dates.length - 1];
+    const sent = new Set((await this.db.query<{ result_name: string }>('select result_name from marks_sent where plan = any($1)', [ids.map(String)])).map((r) => r.result_name));
+    const period = periodLabel(from, to);
+    const r = await this.statements(exams, from, to, period, b.groupIds ?? [], b.includeSent ? undefined : sent);
+    return { ...r, period, alreadySent: b.includeSent ? 0 : sent.size };
+  }
+
+  /** Batch: tests approved in (since, until] (app-timezone times) → their statements. */
+  async forWindow(since: Date, until: Date, fallbackPeriod: string, groupIds: number[]) {
+    const exams = (await this.exams({ approved_since: since.toISOString() })).filter((e) => Date.parse(e.approved_at) <= until.getTime());
+    const sections = await this.sectionsOf(groupIds);
+    const mine = exams.filter((e) => !sections || sections.has(`${e.class}|${e.section}`));
+    if (!mine.length) return { exams: mine, period: fallbackPeriod, students: [], data: new Map<number, Statement>(), notInApp: 0 };
+    // Ranks over the test dates of what was approved, up to today; the message names the days the tests were held
+    const dates = mine.map((e) => e.date).sort();
+    const to = frappeNow(until).slice(0, 10);
+    const from = dates[0] < to ? dates[0] : to;
+    const period = periodLabel(from, dates[dates.length - 1] < to ? dates[dates.length - 1] : to);
+    return { exams: mine, period, ...(await this.statements(mine, from, to, period, groupIds)) };
   }
 
   async recordSent(data: Map<number, Statement>, campaignId: number | null, runId: number | null) {
@@ -220,6 +203,9 @@ export class MarksService {
     }
   }
 }
+
+/** The app-timezone day of an exact time ("2026-12-14T09:12:41Z" → "2026-12-14"). */
+export const localDay = (iso: string) => frappeNow(new Date(iso)).slice(0, 10);
 
 /** Rank rules and the rank lines, shared by batch summaries and manual marks (they used to sit in the Daily report). */
 @Controller('oneclick/marks-settings')

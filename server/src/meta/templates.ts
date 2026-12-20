@@ -40,10 +40,10 @@ export const TEMPLATES: Record<string, TemplateDef> = {
       // The body reads "…, class {{2}}.", so the fallback must read well after the word "class"
       { expr: '{{#if section}}{{section}}{{else}}{{class}}{{/if}}', example: '5TH A', fallback: 'not on record', max: 40 },
       { expr: '{{period}}', example: '7 Dec 2026 – 13 Dec 2026', fallback: 'latest marks', max: 80 },
-      { expr: '{{marks}}', example: 'Maths – Weekly Test (10 Dec): 18/20 (90%), rank 3 of 32; Science – average 16.5/20 (83%) over 2 tests, rank 5 of 32', max: 600 },
+      { expr: '{{marks}}', example: 'Maths – FA2 (10 Dec): 18/20 (90%) · rank 3 of 64; Science – average 16.5/20 (83%) over 2 tests · rank 5 of 64', max: 600 },
       { expr: '{{total}} / {{max}} ({{percent}}%)', example: '34.5 / 40 (86%)' },
-      { expr: '{{rank_text}}', example: 'rank 4 of 32 in 5TH A, up 2 places since last week (was 6th)', fallback: 'shared once the whole class has been marked', max: 200 },
-      { expr: '{{month_text}}', example: '84% (grade B), up 6% from 78% last month', fallback: 'shown once a few tests have been marked this month', max: 160 },
+      { expr: '{{rank_text}}', example: 'rank 4 of 64 in 5TH, ▲ up 2 places since last week (was 6th)', fallback: 'shared once the whole class has been marked', max: 200 },
+      { expr: '{{month_text}}', example: "84% (Excellent) — ▲ up 12% from last month's 72% (Average → Excellent)", fallback: 'shown once a few tests have been marked this month', max: 160 },
     ],
     button: { text: 'View score card', path: '/s/', param: { expr: '{{scorecard_token}}', example: 'k3Jd8sLq0pXa2mNv7RtY4wZe' } },
   },
