@@ -30,6 +30,7 @@ export interface CampaignSpec {
   data: Map<number, StudentVars>;
   auto?: boolean;                    // sent by a schedule (batch marks summaries / fee reminders / birthdays), not by hand
   quietHours?: boolean;              // false = send even during quiet hours (midnight birthday wishes)
+  sendAt?: Date;                     // the messages wait until then (a batch prepared at 01:00 that sends at 05:00)
 }
 
 /**
@@ -212,6 +213,11 @@ export class OneClickService {
       await tx.query(`update campaigns set audience = $2 where id=$1`, [c!.id, JSON.stringify({ csv, oneClick: { kind: spec.kind, ref: spec.ref, label: spec.label, auto: !!spec.auto } })]);
     });
     const launched = await this.campaigns.launch(c!.id, false);
+    // Hold the whole campaign until sendAt; per-child messages to one parent keep their few minutes apart
+    if (spec.sendAt) {
+      await this.db.query(`update messages set not_before = $2::timestamptz + greatest(coalesce(not_before, now()) - now(), interval '0')
+                           where campaign_id=$1 and status='queued'`, [c!.id, spec.sendAt]);
+    }
     for (const st of students) {
       await this.db.query('insert into oneclick_log(kind, ref, student_id, campaign_id, summary) values ($1,$2,$3,$4,$5)',
         [spec.kind, spec.ref, st.id, c!.id, spec.data.get(st.id)!.summary]);

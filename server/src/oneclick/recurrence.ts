@@ -79,6 +79,24 @@ export function periodDays(r: Recurrence): number {
   return Math.max(...d.map((x, i) => (i + 1 < d.length ? d[i + 1] - x : d[0] + 7 - x)));
 }
 
+export const PREPARE_WINDOW_MIN = 120;   // a batch that prepares early keeps retrying for this long after its slot…
+export const RETRY_EVERY_MIN = 15;       // …this often, and never past its send time
+
+/** When a scheduled run's messages go out: for a batch that prepares early, the slot's day at the send time; null = straight away. */
+export function sendAtFor(prepareTime: string | null, sendTime: string, slot: Date | null, now: Date): Date | null {
+  if (!prepareTime || !slot) return null;
+  const at = atLocal(localDay(slot), hhmmToMinutes(sendTime));
+  return at > now ? at : null;
+}
+
+/** When to try a failed early preparation again: every 15 minutes for 2 hours after the slot, never past the send time. Null = give up. */
+export function retryAt(prepareTime: string | null, sendTime: string, slot: Date | null, now: Date): Date | null {
+  if (!prepareTime || !slot) return null;
+  const end = Math.min(slot.getTime() + PREPARE_WINDOW_MIN * 60_000, atLocal(localDay(slot), hhmmToMinutes(sendTime)).getTime());
+  const next = now.getTime() + RETRY_EVERY_MIN * 60_000;
+  return next < end ? new Date(next) : null;
+}
+
 /** What the scheduler does with a schedule whose stored next slot is `slot`, at `now`. */
 export function dueAction(t: Timing, slot: Date, now: Date, holidays: Set<string>): 'wait' | 'run' | 'missed' | 'stale' {
   if (slot > now) return 'wait';
