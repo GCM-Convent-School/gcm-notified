@@ -21,6 +21,9 @@ interface Thread {
   items: Item[];
 }
 interface Settings { inbox: { quickReplies: string[] } }
+/** A number parents write to: "m:<Meta phone number id>" or "w:<WAHA number id>". */
+interface InboxNumber { key: string; channel: 'meta' | 'waha'; label: string; phone: string | null; test: boolean; sends: boolean; conversations: number; unread: number; open: number }
+const NUMBER_KEY = 'inbox.number';
 
 const FILTERS = [['open', 'Open'], ['unread', 'Unread'], ['closed', 'Closed'], ['all', 'All']] as const;
 const TAGS: Record<'useful' | 'not_useful', [string, string]> = { useful: ['⭐ Useful', 'green'], not_useful: ['Not useful', 'slate'] };
@@ -41,7 +44,20 @@ export default function Inbox() {
   const [search, setSearch] = useState('');
   const [q, setQ] = useState('');
   useEffect(() => { const t = setTimeout(() => setQ(search), 300); return () => clearTimeout(t); }, [search]);
-  const list = useLoad(() => api.get<ConvRow[]>(`/inbox?filter=${filter}&tag=${tag}&search=${encodeURIComponent(q)}`), [filter, tag, q], 8000);
+  // Which of our numbers to show: remembered; the first time, the Meta number (the one parents reply to on the official API)
+  const numbers = useLoad(() => api.get<InboxNumber[]>('/inbox/numbers'), [], 15000);
+  const [number, setNumberState] = useState<string | null>(() => localStorage.getItem(NUMBER_KEY));
+  const setNumber = (k: string) => { localStorage.setItem(NUMBER_KEY, k); setNumberState(k); };
+  useEffect(() => {
+    if (!numbers.data) return;
+    if (number === null || (number !== 'all' && !numbers.data.some((n) => n.key === number))) {
+      setNumberState(numbers.data.find((n) => n.channel === 'meta')?.key ?? 'all');
+    }
+  }, [numbers.data, number]);
+  const shown = number ?? 'all';
+  const list = useLoad(() => number === null ? Promise.resolve(null as unknown as ConvRow[]) : api.get<ConvRow[]>(`/inbox?filter=${filter}&tag=${tag}&number=${shown === 'all' ? '' : encodeURIComponent(shown)}&search=${encodeURIComponent(q)}`),
+    [filter, tag, q, shown, number === null], 8000);
+  const current = numbers.data?.find((n) => n.key === shown);
   const open = (id: number) => setParams({ c: String(id) });
 
   return (
@@ -52,6 +68,15 @@ export default function Inbox() {
             <h1 className="text-lg font-semibold text-slate-900">Inbox</h1>
             <Link to="/settings?tab=inbox" className="text-xs text-brand-700 hover:underline">Auto-replies & alerts</Link>
           </div>
+          {numbers.data && numbers.data.length > 0 && (
+            <select className="input py-1.5 text-sm" value={shown} onChange={(e) => setNumber(e.target.value)} aria-label="Number">
+              <option value="all">All numbers ({numbers.data.reduce((a, n) => a + n.unread, 0)} unread)</option>
+              {numbers.data.map((n) => (
+                <option key={n.key} value={n.key}>
+                  {n.channel === 'meta' ? '☁️' : '📱'} {n.label}{n.phone ? ` · ${n.phone}` : ''}{n.test ? ' (test number)' : ''} — {n.unread} unread / {n.conversations}
+                </option>))}
+            </select>
+          )}
           <input className="input" placeholder="Search name, phone or student" value={search} onChange={(e) => setSearch(e.target.value)} />
           <div className="flex gap-1 rounded-lg bg-slate-100 p-1 text-xs">
             {FILTERS.map(([k, l]) => (
@@ -63,7 +88,10 @@ export default function Inbox() {
         </div>
         <div className="min-h-0 flex-1 overflow-y-auto">
           {list.error && <p className="p-4 text-sm text-red-600">{list.error}</p>}
-          {list.data && !list.data.length && <p className="p-6 text-center text-sm text-slate-500">No conversations here. When parents reply on WhatsApp, they show up in this list.</p>}
+          {list.data && !list.data.length && <p className="p-6 text-center text-sm text-slate-500">
+            {current ? <>No conversations here for {current.label}{current.phone ? ` (${current.phone})` : ''}. Messages sent to this number show up in this list.</>
+              : 'No conversations here. When parents reply on WhatsApp, they show up in this list.'}
+          </p>}
           {list.data?.map((c) => (
             <button key={c.id} onClick={() => open(c.id)}
               className={`block w-full border-b border-slate-50 px-3 py-2.5 text-left hover:bg-slate-50 ${selected === c.id ? 'bg-brand-50' : ''}`}>

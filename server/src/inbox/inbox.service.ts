@@ -20,6 +20,8 @@ const EXT: Record<string, string> = {
   'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp', 'video/mp4': '.mp4', 'audio/ogg': '.ogg', 'audio/mpeg': '.mp3', 'audio/mp4': '.m4a', 'application/pdf': '.pdf',
 };
 const RANK: Record<string, number> = { sent: 2, delivered: 3, read: 4 };
+/** Which of our numbers a conversation (alias c) came in on: "m:<Meta phone number id>" or "w:<WAHA number id>". Old Meta chats have no id: the sending number. */
+const NUMBER_KEY = `(case when c.channel = 'meta' then 'm:' || coalesce(c.meta_phone_id, (select phone_number_id from meta_config where id=1)) else 'w:' || c.number_id end)`;
 
 interface Conv {
   id: number; channel: 'waha' | 'meta'; number_id: number | null; phone: string; chat_id: string; name: string | null;
@@ -242,8 +244,32 @@ export class InboxService implements OnModuleInit {
   }
 
   // ---------- dashboard ----------
-  async list(q: { filter?: string; search?: string; tag?: string }) {
+  /**
+   * The numbers parents write to, for the Inbox's number filter: Meta numbers first (the one that sends first),
+   * then the WAHA numbers, each with how many conversations and unread ones it has. A key is "m:<phone number id>" or "w:<id>".
+   */
+  async numbers() {
+    const counts = new Map((await this.db.query<{ key: string; conversations: number; unread: number; open: number }>(
+      `select ${NUMBER_KEY} as key, count(*)::int conversations, count(*) filter (where c.unread > 0)::int unread, count(*) filter (where c.status='open')::int open
+       from conversations c group by 1`)).map((r) => [r.key, r]));
+    const meta = await this.db.query<{ phone_number_id: string; display_phone: string | null; verified_name: string | null; test_number: boolean; sends: boolean; seen_in_account: boolean }>(
+      `select n.phone_number_id, n.display_phone, n.verified_name, n.test_number, n.seen_in_account,
+              n.phone_number_id = (select phone_number_id from meta_config where id=1) as sends
+       from meta_numbers n order by 6 desc, n.test_number desc, n.display_phone`);
+    const waha = await this.db.query<{ id: number; label: string; phone: string | null; status: string }>('select id, label, phone, status from wa_numbers order by id');
+    const zero = { conversations: 0, unread: 0, open: 0 };
+    return [
+      ...meta.filter((n) => n.seen_in_account || counts.has(`m:${n.phone_number_id}`)).map((n) => ({
+        key: `m:${n.phone_number_id}`, channel: 'meta', label: n.verified_name || 'Meta Cloud API', phone: n.display_phone, test: n.test_number, sends: n.sends,
+        ...(counts.get(`m:${n.phone_number_id}`) ?? zero),
+      })),
+      ...waha.map((n) => ({ key: `w:${n.id}`, channel: 'waha', label: n.label, phone: n.phone, test: false, sends: n.status === 'WORKING', ...(counts.get(`w:${n.id}`) ?? zero) })),
+    ];
+  }
+
+  async list(q: { filter?: string; search?: string; tag?: string; number?: string }) {
     const filter = ['open', 'closed', 'unread', 'all'].includes(String(q.filter)) ? q.filter : 'open';
+    const number = /^(m:[\w.-]+|w:\d+)$/.test(String(q.number ?? '')) ? String(q.number) : '';
     const search = String(q.search ?? '').trim();
     const digits = search.replace(/\D/g, '');
     return this.db.query(
@@ -257,8 +283,9 @@ export class InboxService implements OnModuleInit {
          and ($2 = '' or c.name ilike '%' || $2 || '%' or ($3 <> '' and c.phone like '%' || $3 || '%')
               or exists (select 1 from students s where c.phone in (s.father_phone, s.mother_phone, s.student_phone) and s.student_name ilike '%' || $2 || '%'))
          and ($4 = '' or ($4 = 'untagged' and c.tag is null) or c.tag = $4)
+         and ($5 = '' or ${NUMBER_KEY} = $5)
        order by c.last_at desc nulls last limit 300`,
-      [filter, search, digits.length >= 4 ? digits : '', ['useful', 'not_useful', 'untagged'].includes(String(q.tag)) ? q.tag : '']);
+      [filter, search, digits.length >= 4 ? digits : '', ['useful', 'not_useful', 'untagged'].includes(String(q.tag)) ? q.tag : '', number]);
   }
 
   /** One conversation: who it is, and the chat merged with the notifications we sent them (so a reply shows what it answers). */
@@ -394,6 +421,7 @@ export class InboxController {
   constructor(private readonly svc: InboxService) {}
   @Get() list(@Query() q: any) { return this.svc.list(q); }
   @Get('counts') counts() { return this.svc.counts(); }
+  @Get('numbers') numbers() { return this.svc.numbers(); }
   @Get('storage') storage() { return this.svc.storage(); }
   @Post('cleanup') cleanup() { return this.svc.cleanup(true); }
   @Get('templates') templates() { return this.svc.templates(); }
