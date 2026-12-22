@@ -1,10 +1,10 @@
 import { useEffect, useState } from 'react';
 import { api, fmtDate } from '../../api';
-import { Badge, Card, Field, useLoad, useToast } from '../../components/ui';
-import { EnginesCard, loadMeta, MetaConfig, MetaNumber, MetaTemplate, setMetaCache, STATUS_TONE, statusText, useMeta } from '../../components/engine';
+import { Badge, Card, Field, Fold, useLoad, useToast } from '../../components/ui';
+import { loadMeta, MetaConfig, MetaNumber, MetaTemplate, setMetaCache, STATUS_TONE, statusText, useMeta } from '../../components/engine';
 
-/** Settings → Meta Cloud API: credentials, webhook, the templates to get approved, and which notification uses which engine. */
-export function MetaTab() {
+/** Settings → Meta Cloud API: the connection (numbers, receiving, Meta app) or the templates to get approved. */
+export function MetaTab({ view }: { view: 'connection' | 'templates' }) {
   const meta = useMeta();
   const toast = useToast();
   const [form, setForm] = useState({ phoneNumberId: '', wabaId: '', accessToken: '', appSecret: '', apiVersion: 'v21.0', perSecond: 5 });
@@ -45,82 +45,7 @@ export function MetaTab() {
   const copy = (text: string, what: string) => navigator.clipboard.writeText(text).then(() => toast(`${what} copied`));
   const set = (k: keyof typeof form, v: string | number) => setForm({ ...form, [k]: v });
 
-  return (
-    <div className="space-y-5">
-      <EnginesCard showLink={false} />
-
-      <Card title="Meta app" actions={<Badge tone={c.ready ? 'green' : 'amber'}>{c.ready ? 'Set up' : 'Not set up'}</Badge>}>
-        <p className="mb-4 text-sm text-slate-600">
-          From <b>Meta Business Suite → WhatsApp Manager</b> and your app on <b>developers.facebook.com</b> (WhatsApp → API Setup). Use a
-          <b> System User</b> token with <code>whatsapp_business_messaging</code> and <code>whatsapp_business_management</code> — temporary tokens expire in 24 hours.
-        </p>
-        <div className="grid gap-4 md:grid-cols-2">
-          <Field label="Phone number ID" hint="Not the phone number itself — the long ID next to it. With several numbers, pick the sender below instead."><input className="input font-mono" value={form.phoneNumberId} onChange={(e) => set('phoneNumberId', e.target.value)} placeholder="1234567890123456" /></Field>
-          <Field label="WhatsApp Business Account ID"><input className="input font-mono" value={form.wabaId} onChange={(e) => set('wabaId', e.target.value)} placeholder="1234567890123456" /></Field>
-          <Field label="Access token" hint={c.hasToken ? `Saved (ends in …${c.tokenEnds}). Leave empty to keep it.` : 'Stored on the server only; never shown again.'}>
-            <input className="input font-mono" type="password" autoComplete="off" value={form.accessToken} onChange={(e) => set('accessToken', e.target.value)} placeholder={c.hasToken ? '••••••••  (saved)' : 'EAAG…'} />
-          </Field>
-          <Field label="App secret" hint={c.hasAppSecret ? 'Saved. Leave empty to keep it.' : 'App settings → Basic. Needed to trust delivery receipts and STOP replies.'}>
-            <input className="input font-mono" type="password" autoComplete="off" value={form.appSecret} onChange={(e) => set('appSecret', e.target.value)} placeholder={c.hasAppSecret ? '••••••••  (saved)' : ''} />
-          </Field>
-          <Field label="Graph API version"><input className="input w-32 font-mono" value={form.apiVersion} onChange={(e) => set('apiVersion', e.target.value)} /></Field>
-          <Field label="Messages per second" hint="Meta allows far more; a gentle pace keeps the number's quality rating safe">
-            <input className="input w-32" type="number" min={1} max={50} value={form.perSecond} onChange={(e) => set('perSecond', Number(e.target.value))} />
-          </Field>
-        </div>
-        <div className="mt-4 flex flex-wrap items-center gap-2">
-          <button className="btn-primary" disabled={!!busy} onClick={save}>{busy === 'save' ? 'Saving…' : 'Save'}</button>
-          <button className="btn-secondary" disabled={!!busy || !c.ready} onClick={test}>{busy === 'test' ? 'Checking…' : 'Test connection'}</button>
-          {tested && <span className="text-sm text-slate-600">✓ {tested.number} · {tested.name} · quality {tested.quality?.toLowerCase() ?? '?'}{tested.limit ? ` · ${tested.limit.replace('TIER_', '')} people/day` : ''}</span>}
-          {!c.sendingEnabled && <Badge tone="amber">dry-run: nothing is really sent</Badge>}
-        </div>
-      </Card>
-
-      <Card title="Numbers in this WhatsApp account" actions={<button className="btn-secondary" disabled={!!busy || !c.hasToken || !c.wabaId} onClick={findNumbers}>{busy === 'numbers' ? 'Looking…' : '↻ Find numbers'}</button>}>
-        <p className="mb-3 text-sm text-slate-600">
-          Every number here receives parents' replies into the <b>Inbox</b>, and a reply always goes back from the number the parent wrote to.
-          Notifications (marks, fees, birthdays) go from the number marked <b>Sends notifications</b>.
-        </p>
-        {!c.numbers?.length ? <p className="text-sm text-slate-500">{c.hasToken && c.wabaId ? 'Click "Find numbers" to list them.' : 'Save the account ID and access token first.'}</p> : (
-          <div className="divide-y divide-slate-100 rounded-lg border border-slate-200">
-            {c.numbers.map((n) => (
-              <div key={n.phone_number_id} className={`flex flex-wrap items-center gap-3 px-3 py-2.5 ${n.seen_in_account ? '' : 'opacity-50'}`}>
-                <div className="min-w-0 flex-1">
-                  <div className="text-sm font-medium text-slate-900">{n.display_phone ?? 'Unknown number'} {n.verified_name && <span className="font-normal text-slate-500">· {n.verified_name}</span>}</div>
-                  <div className="font-mono text-[11px] text-slate-400">ID {n.phone_number_id}</div>
-                  {n.test_number && <div className="text-xs text-amber-700">Meta test number — can only message the up to 5 numbers verified under API Setup → To. Replies to it still reach the Inbox.</div>}
-                  {!n.seen_in_account && <div className="text-xs text-red-600">Not found in this WhatsApp account — it can't send notifications. ↻ Find numbers checks again.</div>}
-                  {n.name_status && !['APPROVED', 'AVAILABLE_WITHOUT_REVIEW', 'NONE'].includes(n.name_status) && <div className="text-xs text-amber-700">
-                    {n.name_status === 'PENDING_REVIEW' ? 'Display name is being reviewed by Meta.'
-                      : n.name_status === 'DECLINED' ? 'Meta declined this display name. If you have asked for a new name, it may still be in review — WhatsApp Manager → Phone numbers shows it.'
-                      : `Display name: ${n.name_status.toLowerCase().replace(/_/g, ' ')}`}
-                  </div>}
-                </div>
-                {n.quality && <Badge tone={n.quality === 'GREEN' ? 'green' : n.quality === 'YELLOW' ? 'amber' : n.quality === 'RED' ? 'red' : 'slate'}>quality {n.quality.toLowerCase()}</Badge>}
-                {n.status && <Badge tone={n.status === 'CONNECTED' ? 'green' : 'slate'}>{n.status.toLowerCase()}</Badge>}
-                {n.sends ? <Badge tone="green">✓ Sends notifications</Badge>
-                  : <button className="btn-secondary px-3 py-1 text-xs" disabled={!!busy || !n.seen_in_account} onClick={() => makeSender(n)}>Send notifications from this</button>}
-              </div>
-            ))}
-          </div>
-        )}
-      </Card>
-
-      <ReceivingCard hasAppSecret={c.hasAppSecret} />
-
-      <Card title="Webhook details (to set it up by hand)">
-        <p className="mb-3 text-sm text-slate-600">In your Meta app: <b>WhatsApp → Configuration → Webhook → Edit</b>, paste these two, then <b>Manage</b> and subscribe to <code>messages</code> and <code>message_template_status_update</code>.</p>
-        <div className="space-y-2">
-          {([['Callback URL', c.webhookUrl], ['Verify token', c.verifyToken]] as const).map(([l, v]) => (
-            <div key={l} className="flex items-center gap-2">
-              <span className="w-28 shrink-0 text-xs text-slate-500">{l}</span>
-              <code className="min-w-0 flex-1 truncate rounded bg-slate-50 px-2 py-1.5 text-xs">{v}</code>
-              <button className="btn-ghost px-2 py-1 text-xs" onClick={() => copy(v, l)}>Copy</button>
-            </div>))}
-        </div>
-        {!c.hasAppSecret && <p className="mt-3 text-xs text-amber-700">Save the App secret above — until then the app ignores webhook calls (it cannot tell they really come from Meta).</p>}
-      </Card>
-
+  if (view === 'templates') return (
       <Card title="Templates for approval" actions={<button className="btn-secondary" disabled={!!busy || !c.ready} onClick={sync}>{busy === 'sync' ? 'Checking…' : '↻ Check status'}</button>}>
         <p className="mb-4 text-sm text-slate-600">
           Meta only delivers pre-approved templates to parents who have not written first. Marks and fee templates are plain facts about the parent's own child,
@@ -164,6 +89,88 @@ export function MetaTab() {
           exactly — the app finds it by name. Templates Meta doesn't have yet are submitted automatically, and their status is re-checked every 30 minutes.
         </p>
       </Card>
+  );
+
+  // Until it is fully set up, the Meta app's fields come first
+  const setUp = c.ready && c.hasAppSecret;
+  const app = (
+      <Card title="Meta app" actions={<Badge tone={c.ready ? 'green' : 'amber'}>{c.ready ? 'Set up' : 'Not set up'}</Badge>}>
+        <p className="mb-4 text-sm text-slate-600">
+          From <b>Meta Business Suite → WhatsApp Manager</b> and your app on <b>developers.facebook.com</b> (WhatsApp → API Setup). Use a
+          <b> System User</b> token with <code>whatsapp_business_messaging</code> and <code>whatsapp_business_management</code> — temporary tokens expire in 24 hours.
+        </p>
+        <div className="grid gap-4 md:grid-cols-2">
+          <Field label="Phone number ID" hint="Not the phone number itself — the long ID next to it. With several numbers, pick the sender below instead."><input className="input font-mono" value={form.phoneNumberId} onChange={(e) => set('phoneNumberId', e.target.value)} placeholder="1234567890123456" /></Field>
+          <Field label="WhatsApp Business Account ID"><input className="input font-mono" value={form.wabaId} onChange={(e) => set('wabaId', e.target.value)} placeholder="1234567890123456" /></Field>
+          <Field label="Access token" hint={c.hasToken ? `Saved (ends in …${c.tokenEnds}). Leave empty to keep it.` : 'Stored on the server only; never shown again.'}>
+            <input className="input font-mono" type="password" autoComplete="off" value={form.accessToken} onChange={(e) => set('accessToken', e.target.value)} placeholder={c.hasToken ? '••••••••  (saved)' : 'EAAG…'} />
+          </Field>
+          <Field label="App secret" hint={c.hasAppSecret ? 'Saved. Leave empty to keep it.' : 'App settings → Basic. Needed to trust delivery receipts and STOP replies.'}>
+            <input className="input font-mono" type="password" autoComplete="off" value={form.appSecret} onChange={(e) => set('appSecret', e.target.value)} placeholder={c.hasAppSecret ? '••••••••  (saved)' : ''} />
+          </Field>
+          <Field label="Graph API version"><input className="input w-32 font-mono" value={form.apiVersion} onChange={(e) => set('apiVersion', e.target.value)} /></Field>
+          <Field label="Messages per second" hint="Meta allows far more; a gentle pace keeps the number's quality rating safe">
+            <input className="input w-32" type="number" min={1} max={50} value={form.perSecond} onChange={(e) => set('perSecond', Number(e.target.value))} />
+          </Field>
+        </div>
+        <div className="mt-4 flex flex-wrap items-center gap-2">
+          <button className="btn-primary" disabled={!!busy} onClick={save}>{busy === 'save' ? 'Saving…' : 'Save'}</button>
+          <button className="btn-secondary" disabled={!!busy || !c.ready} onClick={test}>{busy === 'test' ? 'Checking…' : 'Test connection'}</button>
+          {tested && <span className="text-sm text-slate-600">✓ {tested.number} · {tested.name} · quality {tested.quality?.toLowerCase() ?? '?'}{tested.limit ? ` · ${tested.limit.replace('TIER_', '')} people/day` : ''}</span>}
+          {!c.sendingEnabled && <Badge tone="amber">dry-run: nothing is really sent</Badge>}
+        </div>
+      </Card>
+  );
+  return (
+    <div className="space-y-5">
+      {!setUp && app}
+
+      <ReceivingCard hasAppSecret={c.hasAppSecret} />
+
+      <Card title="Numbers in this WhatsApp account" actions={<button className="btn-secondary" disabled={!!busy || !c.hasToken || !c.wabaId} onClick={findNumbers}>{busy === 'numbers' ? 'Looking…' : '↻ Find numbers'}</button>}>
+        <p className="mb-3 text-sm text-slate-600">
+          Every number here receives parents' replies into the <b>Inbox</b>, and a reply always goes back from the number the parent wrote to.
+          Notifications (marks, fees, birthdays) go from the number marked <b>Sends notifications</b>.
+        </p>
+        {!c.numbers?.length ? <p className="text-sm text-slate-500">{c.hasToken && c.wabaId ? 'Click "Find numbers" to list them.' : 'Save the account ID and access token first.'}</p> : (
+          <div className="divide-y divide-slate-100 rounded-lg border border-slate-200">
+            {c.numbers.map((n) => (
+              <div key={n.phone_number_id} className={`flex flex-wrap items-center gap-3 px-3 py-2.5 ${n.seen_in_account ? '' : 'opacity-50'}`}>
+                <div className="min-w-0 flex-1">
+                  <div className="text-sm font-medium text-slate-900">{n.display_phone ?? 'Unknown number'} {n.verified_name && <span className="font-normal text-slate-500">· {n.verified_name}</span>}</div>
+                  <div className="font-mono text-[11px] text-slate-400">ID {n.phone_number_id}</div>
+                  {n.test_number && <div className="text-xs text-amber-700">Meta test number — can only message the up to 5 numbers verified under API Setup → To. Replies to it still reach the Inbox.</div>}
+                  {!n.seen_in_account && <div className="text-xs text-red-600">Not found in this WhatsApp account — it can't send notifications. ↻ Find numbers checks again.</div>}
+                  {n.name_status && !['APPROVED', 'AVAILABLE_WITHOUT_REVIEW', 'NONE'].includes(n.name_status) && <div className="text-xs text-amber-700">
+                    {n.name_status === 'PENDING_REVIEW' ? 'Display name is being reviewed by Meta.'
+                      : n.name_status === 'DECLINED' ? 'Meta declined this display name. If you have asked for a new name, it may still be in review — WhatsApp Manager → Phone numbers shows it.'
+                      : `Display name: ${n.name_status.toLowerCase().replace(/_/g, ' ')}`}
+                  </div>}
+                </div>
+                {n.quality && <Badge tone={n.quality === 'GREEN' ? 'green' : n.quality === 'YELLOW' ? 'amber' : n.quality === 'RED' ? 'red' : 'slate'}>quality {n.quality.toLowerCase()}</Badge>}
+                {n.status && <Badge tone={n.status === 'CONNECTED' ? 'green' : 'slate'}>{n.status.toLowerCase()}</Badge>}
+                {n.sends ? <Badge tone="green">✓ Sends notifications</Badge>
+                  : <button className="btn-secondary px-3 py-1 text-xs" disabled={!!busy || !n.seen_in_account} onClick={() => makeSender(n)}>Send notifications from this</button>}
+              </div>
+            ))}
+          </div>
+        )}
+      </Card>
+
+      {setUp && app}
+
+      <Fold title="Webhook details" hint="Only needed to set up receiving by hand, instead of with Connect receiving.">
+        <p className="mb-3 text-sm text-slate-600">In your Meta app: <b>WhatsApp → Configuration → Webhook → Edit</b>, paste these two, then <b>Manage</b> and subscribe to <code>messages</code> and <code>message_template_status_update</code>.</p>
+        <div className="space-y-2">
+          {([['Callback URL', c.webhookUrl], ['Verify token', c.verifyToken]] as const).map(([l, v]) => (
+            <div key={l} className="flex items-center gap-2">
+              <span className="w-28 shrink-0 text-xs text-slate-500">{l}</span>
+              <code className="min-w-0 flex-1 truncate rounded bg-slate-50 px-2 py-1.5 text-xs">{v}</code>
+              <button className="btn-ghost px-2 py-1 text-xs" onClick={() => copy(v, l)}>Copy</button>
+            </div>))}
+        </div>
+        {!c.hasAppSecret && <p className="mt-3 text-xs text-amber-700">Save the App secret above — until then the app ignores webhook calls (it cannot tell they really come from Meta).</p>}
+      </Fold>
     </div>
   );
 }

@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { api, fmtDate } from '../../api';
-import { Badge, Card, Field, Modal, statusTone, useLoad, useToast } from '../../components/ui';
+import { Badge, Card, Field, Fold, Modal, statusTone, useLoad, useToast } from '../../components/ui';
 import { Phone } from '../../components/phone';
 
 const ERRORS: [number, string, string][] = [
@@ -100,7 +100,7 @@ export function ApiTab({ perMinute, onPerMinute, expireMinutes, onExpireMinutes,
             </select>
           </Field>
         </div>
-        <p className="mt-2 text-xs text-slate-500">A message that can't go out in time is dropped (status <i>skipped</i>) rather than sent late. Senders can also pass <code>expires_in</code> (seconds) per message, e.g. 600 for a login code. The pace uses the delays and pauses of the speed preset in Sending &amp; safety.</p>
+        <p className="mt-2 text-xs text-slate-500">A message that can't go out in time is dropped (status <i>skipped</i>) rather than sent late. Senders can also pass <code>expires_in</code> (seconds) per message, e.g. 600 for a login code. The pace uses the delays and pauses of the speed preset in Messages → Speed &amp; safety.</p>
       </Card>
 
       <Card title="API keys" actions={<span className="text-xs text-slate-500">Keys are shown once, then stored only as a fingerprint</span>}>
@@ -122,9 +122,30 @@ export function ApiTab({ perMinute, onPerMinute, expireMinutes, onExpireMinutes,
               </tr>))}</tbody>
           </table>
         ) : <p className="text-sm text-slate-500">No keys yet. Create one for each system that sends messages, so each can be revoked on its own.</p>}
+        <div className="mt-4 border-t border-slate-100 pt-4">
+          <Field label="Requests per key per minute">
+            <input className="input w-28" type="number" min={1} max={600} value={perMinute} onChange={(e) => onPerMinute(Number(e.target.value))} />
+          </Field>
+        </div>
       </Card>
 
-      <Card title="Send a message / Webhook">
+      <Card title="Recent API messages">
+        {recent.data?.length ? (
+          <table className="table">
+            <thead><tr><th>When</th><th>Key</th><th>To</th><th>From</th><th>Status</th></tr></thead>
+            <tbody>{recent.data.map((m) => (
+              <tr key={m.id}>
+                <td className="text-xs text-slate-500">{fmtDate(m.created_at)}</td>
+                <td className="text-xs">{m.key_name}{m.client_ref && <span className="ml-1 text-slate-400">#{m.client_ref}</span>}</td>
+                <td><Phone value={m.phone} />{m.media_id && <a href={`/api/media/${m.media_id}`} target="_blank" rel="noreferrer" className="ml-1.5 text-xs text-brand-700 hover:underline" title="Sent with an image">🖼 image</a>}</td>
+                <td className="text-xs">{m.number_label}{m.template && <div className="font-mono text-[11px] text-slate-500">{m.template}</div>}</td>
+                <td><Badge tone={statusTone(m.status)}>{m.status}</Badge>{m.error && <div className="mt-0.5 text-xs text-slate-500">{m.error}</div>}</td>
+              </tr>))}</tbody>
+          </table>
+        ) : <p className="text-sm text-slate-500">Nothing sent through the API yet.</p>}
+      </Card>
+
+      <Fold title="Developer guide" hint="How another system sends messages and templates, checks their status and clears its queue.">
         <div className="space-y-4 text-sm">
           <p className="text-slate-600">
             There are two ways to send: <b>a message</b> (your own text, optionally with an image) through the school's connected WhatsApp numbers (WAHA),
@@ -228,27 +249,8 @@ curl -X POST ${base}/queue/clear -H "Authorization: Bearer autosend_YOUR_API_KEY
             <thead><tr><th className="w-16">HTTP</th><th>error</th><th>What to do</th></tr></thead>
             <tbody>{ERRORS.map(([c, e, w]) => <tr key={c}><td className="tabular-nums">{c}</td><td className="font-mono text-xs">{e}</td><td className="text-xs">{w}</td></tr>)}</tbody>
           </table>
-          <Field label="Requests per key per minute">
-            <input className="input w-28" type="number" min={1} max={600} value={perMinute} onChange={(e) => onPerMinute(Number(e.target.value))} />
-          </Field>
         </div>
-      </Card>
-
-      <Card title="Recent API messages">
-        {recent.data?.length ? (
-          <table className="table">
-            <thead><tr><th>When</th><th>Key</th><th>To</th><th>From</th><th>Status</th></tr></thead>
-            <tbody>{recent.data.map((m) => (
-              <tr key={m.id}>
-                <td className="text-xs text-slate-500">{fmtDate(m.created_at)}</td>
-                <td className="text-xs">{m.key_name}{m.client_ref && <span className="ml-1 text-slate-400">#{m.client_ref}</span>}</td>
-                <td><Phone value={m.phone} />{m.media_id && <a href={`/api/media/${m.media_id}`} target="_blank" rel="noreferrer" className="ml-1.5 text-xs text-brand-700 hover:underline" title="Sent with an image">🖼 image</a>}</td>
-                <td className="text-xs">{m.number_label}{m.template && <div className="font-mono text-[11px] text-slate-500">{m.template}</div>}</td>
-                <td><Badge tone={statusTone(m.status)}>{m.status}</Badge>{m.error && <div className="mt-0.5 text-xs text-slate-500">{m.error}</div>}</td>
-              </tr>))}</tbody>
-          </table>
-        ) : <p className="text-sm text-slate-500">Nothing sent through the API yet.</p>}
-      </Card>
+      </Fold>
 
       <Modal open={!!created} onClose={() => setCreated(null)} title={`Key for "${created?.name}"`}>
         <p className="mb-3 text-sm text-slate-600">Copy it now and store it in the other system's settings. <b>It won't be shown again</b> — if lost, revoke it and create a new one.</p>

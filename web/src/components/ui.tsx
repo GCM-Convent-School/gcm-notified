@@ -14,6 +14,19 @@ export function Card({ title, actions, children, className = '' }: { title?: Rea
   );
 }
 
+/** A card that starts closed: for details most people never need. */
+export function Fold({ title, hint, open, children }: { title: string; hint?: ReactNode; open?: boolean; children: ReactNode }) {
+  return (
+    <details className="card group" open={open}>
+      <summary className="flex cursor-pointer list-none items-center gap-2 px-4 py-3 [&::-webkit-details-marker]:hidden">
+        <span className="text-xs text-slate-400 transition-transform group-open:rotate-90" aria-hidden>▶</span>
+        <span className="min-w-0"><span className="text-sm font-semibold text-slate-700">{title}</span>{hint && <span className="block text-xs text-slate-500">{hint}</span>}</span>
+      </summary>
+      <div className="border-t border-slate-100 p-4">{children}</div>
+    </details>
+  );
+}
+
 export function PageHeader({ title, subtitle, actions }: { title: string; subtitle?: ReactNode; actions?: ReactNode }) {
   return (
     <div className="mb-5 flex flex-wrap items-end justify-between gap-3">

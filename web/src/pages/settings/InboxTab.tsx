@@ -13,7 +13,7 @@ const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const mb = (b: number) => `${(b / 1024 / 1024).toFixed(1)} MB`;
 
 /** Settings → Inbox. Edits the page's settings copy; the page's Save button stores it. */
-export function InboxTab({ v, set, adminPhone }: { v: InboxSettings; set: (path: string, value: unknown) => void; adminPhone: string }) {
+export function InboxTab({ view, v, set, adminPhone }: { view: 'replies' | 'storage'; v: InboxSettings; set: (path: string, value: unknown) => void; adminPhone: string }) {
   const toast = useToast();
   const st = useLoad(() => api.get<Storage>('/inbox/storage'), []);
   const [cleaning, setCleaning] = useState(false);
@@ -26,12 +26,12 @@ export function InboxTab({ v, set, adminPhone }: { v: InboxSettings; set: (path:
     catch (e) { toast((e as Error).message, 'error'); } finally { setCleaning(false); }
   };
 
-  return (
+  if (view === 'replies') return (
     <div className="space-y-5">
       <Card title="Alerts for new replies">
         <div className="space-y-3">
           <Toggle checked={v.alerts} onChange={(x) => set('inbox.alerts', x)} label="Tell me when parents reply"
-            hint={adminPhone ? 'A short summary goes to the admin WhatsApp / email set in Alerts.' : 'Set the admin number in the Alerts tab first.'} />
+            hint={adminPhone ? 'A short summary goes to the admin WhatsApp / email set in Alerts.' : 'Set the admin number in Settings → General → Alerts first.'} />
           <Field label="At most one alert every (minutes)">
             <input className="input w-28" type="number" min={5} max={1440} value={v.alertEveryMinutes} onChange={(e) => set('inbox.alertEveryMinutes', Number(e.target.value))} />
           </Field>
@@ -89,6 +89,10 @@ export function InboxTab({ v, set, adminPhone }: { v: InboxSettings; set: (path:
         </div>
       </Card>
 
+    </div>
+  );
+
+  return (
       <Card title="Storage">
         <div className="space-y-3 text-sm">
           {st.data && (
@@ -105,6 +109,5 @@ export function InboxTab({ v, set, adminPhone }: { v: InboxSettings; set: (path:
           <p className="text-xs text-slate-500">Tag conversations ⭐ Useful or Not useful from the Inbox to decide what goes first.</p>
         </div>
       </Card>
-    </div>
   );
 }
