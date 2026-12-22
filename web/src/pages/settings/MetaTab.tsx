@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { api, fmtDate } from '../../api';
-import { Badge, Card, Field, useToast } from '../../components/ui';
+import { Badge, Card, Field, useLoad, useToast } from '../../components/ui';
 import { EnginesCard, loadMeta, MetaConfig, MetaNumber, MetaTemplate, setMetaCache, STATUS_TONE, statusText, useMeta } from '../../components/engine';
 
 /** Settings → Meta Cloud API: credentials, webhook, the templates to get approved, and which notification uses which engine. */
@@ -106,7 +106,9 @@ export function MetaTab() {
         )}
       </Card>
 
-      <Card title="Webhook (delivery ticks, STOP replies, template reviews)">
+      <ReceivingCard hasAppSecret={c.hasAppSecret} />
+
+      <Card title="Webhook details (to set it up by hand)">
         <p className="mb-3 text-sm text-slate-600">In your Meta app: <b>WhatsApp → Configuration → Webhook → Edit</b>, paste these two, then <b>Manage</b> and subscribe to <code>messages</code> and <code>message_template_status_update</code>.</p>
         <div className="space-y-2">
           {([['Callback URL', c.webhookUrl], ['Verify token', c.verifyToken]] as const).map(([l, v]) => (
@@ -163,5 +165,49 @@ export function MetaTab() {
         </p>
       </Card>
     </div>
+  );
+}
+
+interface Receiving {
+  app: { id: string; name: string } | null; error: string | null; webhookLastAt: string | null; messageLastAt: string | null;
+  steps: { key: 'secret' | 'callback' | 'account' | 'message'; ok: boolean | null; label: string; detail: string }[];
+  dropped: { at: string; why: 'no_secret' | 'bad_signature' } | null;
+}
+
+/** What a parent's message to a Meta number needs to reach the Inbox, checked at Meta, with a button that sets up what the app can. */
+function ReceivingCard({ hasAppSecret }: { hasAppSecret: boolean }) {
+  const toast = useToast();
+  const r = useLoad(() => api.get<Receiving>('/meta/receiving'), [hasAppSecret]);
+  const [busy, setBusy] = useState(false);
+  const connect = async () => {
+    if (!confirm('Connect receiving?\n\nThis changes the Meta app: its WhatsApp webhook will point to this app (replacing any other address), and the WhatsApp account is linked to it.')) return;
+    setBusy(true);
+    try { await api.post('/meta/receiving/connect'); toast('Receiving is connected at Meta'); } catch (e) { toast((e as Error).message, 'error'); } finally { setBusy(false); r.reload(); }
+  };
+  const d = r.data;
+  const todo = d?.steps.some((s) => (s.key === 'callback' || s.key === 'account') && !s.ok);
+  return (
+    <Card title="Receiving messages (Inbox)" actions={<button className="btn-secondary" onClick={r.reload}>↻ Check again</button>}>
+      <p className="mb-3 text-sm text-slate-600">What a parent's message to a Meta number needs to reach the <b>Inbox</b>. Delivery ticks and STOP replies need the same.</p>
+      {r.error && <p className="text-sm text-red-700">{r.error}</p>}
+      {!d ? !r.error && <p className="text-sm text-slate-500">Checking with Meta…</p> : (
+        <>
+          <ol className="space-y-2">
+            {d.steps.map((s) => (
+              <li key={s.key} className="flex gap-2 text-sm">
+                <span aria-label={s.ok ? 'done' : s.ok === false ? 'to fix' : 'not known yet'}>{s.ok ? '✅' : s.ok === false ? '❌' : '⏳'}</span>
+                <span><span className="font-medium text-slate-900">{s.label}</span>
+                  {s.key === 'message' && d.messageLastAt && <span className="text-slate-500"> — last one {fmtDate(d.messageLastAt)}</span>}
+                  {s.detail && <span className="block break-words text-xs text-slate-600">{s.detail}</span>}</span>
+              </li>))}
+          </ol>
+          {d.error && <p className="mt-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">{d.error}</p>}
+          {d.dropped && <p className="mt-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+            A call to the webhook was dropped on {fmtDate(d.dropped.at)}: {d.dropped.why === 'no_secret' ? 'no App secret is saved.' : 'its signature did not match. If it came from Meta, the saved App secret is not this app’s.'}</p>}
+          {todo && <button className="btn-primary mt-3" disabled={busy || !hasAppSecret} title={hasAppSecret ? '' : 'Save the App secret first'} onClick={connect}>{busy ? 'Connecting…' : 'Connect receiving'}</button>}
+          {d.app && <p className="mt-3 text-xs text-slate-500">Meta app: {d.app.name} ({d.app.id})</p>}
+        </>
+      )}
+    </Card>
   );
 }

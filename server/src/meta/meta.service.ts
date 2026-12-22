@@ -10,10 +10,12 @@ import { SenderService } from '../sender/sender.service';
 import { AlertsService } from '../alerts/alerts.service';
 import { inQuietHours } from '../common/time';
 import { maskPhone } from '../common/phone';
+import { ReceivingFacts, receivingSteps, WEBHOOK_FIELDS } from './receiving';
 import { createPayload, publicBase, TEMPLATE_FOR, TEMPLATES, USE_LABEL, USES, Use } from './templates';
 
 interface MetaConfig {
   phone_number_id: string; waba_id: string; access_token: string; app_secret: string; verify_token: string; api_version: string; per_second: number;
+  webhook_last_at: Date | null; message_last_at: Date | null; webhook_dropped_at: Date | null; webhook_dropped_why: string | null;
 }
 export interface MetaTemplateRef { name: string; language: string; use: Use }
 interface Queued { id: number; phone: string | null; chat_id: string; body: string; campaign_id: number | null; ignore_opt_out: boolean; template: { name: string; language: string; params: string[]; button?: string } }
@@ -58,6 +60,7 @@ export class MetaService implements OnModuleDestroy, OnApplicationBootstrap {
   private stopping = false;
   private heldUntil = 0;                 // after an auth error, wait before trying again
   private alerted = false;
+  private notedAt = 0;                   // webhook activity is written at most once a minute
   inbox: MetaInboxHooks | null = null;
 
   constructor(private readonly db: Db, private readonly settings: SettingsService, private readonly sender: SenderService, private readonly alerts: AlertsService) {}
@@ -75,10 +78,10 @@ export class MetaService implements OnModuleDestroy, OnApplicationBootstrap {
   private ready(c: MetaConfig) { return !!(c.phone_number_id && c.waba_id && c.access_token); }
 
   // ---------- Graph API ----------
-  private async graph<T = any>(c: MetaConfig, path: string, init: { method?: string; body?: unknown } = {}): Promise<T> {
+  private async graph<T = any>(c: MetaConfig, path: string, init: { method?: string; body?: unknown; token?: string } = {}): Promise<T> {
     const res = await fetch(`https://graph.facebook.com/${c.api_version}/${path}`, {
       method: init.method ?? 'GET',
-      headers: { Authorization: `Bearer ${c.access_token}`, ...(init.body ? { 'Content-Type': 'application/json' } : {}) },
+      headers: { Authorization: `Bearer ${init.token ?? c.access_token}`, ...(init.body ? { 'Content-Type': 'application/json' } : {}) },
       body: init.body ? JSON.stringify(init.body) : undefined,
       signal: AbortSignal.timeout(20_000),
     });
@@ -182,6 +185,63 @@ export class MetaService implements OnModuleDestroy, OnApplicationBootstrap {
     } catch (e) {
       throw new BadRequestException(`Meta said: ${(e as Error).message}`);
     }
+  }
+
+  // ---------- receiving ----------
+  /** The Meta app the access token belongs to: the one whose webhook must point here. */
+  private app(c: MetaConfig) { return this.graph<{ id: string; name: string }>(c, 'app?fields=id,name'); }
+
+  /** Every step between a parent's message and the Inbox, checked at Meta. */
+  async receiving() {
+    const c = await this.cfg();
+    const webhookUrl = `${config.publicUrl}/api/webhooks/meta`;
+    const f: ReceivingFacts = { hasSecret: !!c.app_secret, webhookUrl, messageLastAt: c.message_last_at };
+    let app: { id: string; name: string } | null = null, error: string | null = null;
+    if (this.ready(c)) {
+      try {
+        app = await this.app(c);
+        const subs = await this.graph<{ data?: { whatsapp_business_api_data?: { id: string } }[] }>(c, `${c.waba_id}/subscribed_apps`);
+        f.accountSubscribed = (subs.data ?? []).some((x) => String(x.whatsapp_business_api_data?.id) === String(app!.id));
+        if (c.app_secret) {
+          const hooks = await this.graph<{ data?: { object: string; callback_url: string; active: boolean; fields?: { name: string }[] }[] }>(
+            c, `${app.id}/subscriptions`, { token: `${app.id}|${c.app_secret}` });
+          const h = (hooks.data ?? []).find((x) => x.object === 'whatsapp_business_account');
+          f.callback = h ? { url: h.callback_url, active: h.active, fields: (h.fields ?? []).map((x) => x.name) } : null;
+        }
+      } catch (e) { error = `Meta said: ${(e as Error).message}`; }
+    }
+    return {
+      app, error, steps: receivingSteps(f), webhookLastAt: c.webhook_last_at, messageLastAt: c.message_last_at,
+      dropped: c.webhook_dropped_at ? { at: c.webhook_dropped_at, why: c.webhook_dropped_why } : null,
+    };
+  }
+
+  /** Points the Meta app's webhook here and links the WhatsApp account to the app (the admin's "Connect receiving"). */
+  async connectReceiving() {
+    const c = await this.cfg();
+    if (!this.ready(c)) throw new BadRequestException('Fill in the phone number ID, WhatsApp Business Account ID and access token first');
+    if (!c.app_secret) throw new BadRequestException('Save the App secret first (Meta app → App settings → Basic)');
+    if (!config.publicUrl.startsWith('https://')) throw new BadRequestException('Meta only sends to an https address');
+    try {
+      const app = await this.app(c);
+      // Meta calls our webhook once with the verify token while this request runs
+      await this.graph(c, `${app.id}/subscriptions`, {
+        method: 'POST', token: `${app.id}|${c.app_secret}`,
+        body: { object: 'whatsapp_business_account', callback_url: `${config.publicUrl}/api/webhooks/meta`, verify_token: c.verify_token, fields: WEBHOOK_FIELDS.join(',') },
+      });
+      await this.graph(c, `${c.waba_id}/subscribed_apps`, { method: 'POST' });
+      await this.db.event('settings', `Meta Cloud API: receiving connected (app "${app.name}")`);
+    } catch (e) {
+      throw new BadRequestException(`Meta said: ${(e as Error).message}`);
+    }
+    return this.receiving();
+  }
+
+  /** Remembers a dropped webhook call, at most once a minute (anyone can call the public address). */
+  private async noteDropped(why: 'no_secret' | 'bad_signature') {
+    if (Date.now() - this.notedAt < 60_000) return;
+    this.notedAt = Date.now();
+    await this.db.query('update meta_config set webhook_dropped_at=now(), webhook_dropped_why=$1 where id=1', [why]).catch(() => undefined);
   }
 
   // ---------- templates ----------
@@ -477,10 +537,13 @@ export class MetaService implements OnModuleDestroy, OnApplicationBootstrap {
   async webhook(raw: Buffer | undefined, signature: string | undefined, body: any) {
     const c = await this.cfg();
     // Unsigned calls could fake receipts or STOP replies, so nothing is accepted until the App Secret is saved
-    if (!c.app_secret) { this.log.warn('Meta webhook ignored: save the App Secret in Settings → Meta Cloud API'); return; }
+    if (!c.app_secret) { this.log.warn('Meta webhook ignored: save the App Secret in Settings → Meta Cloud API'); await this.noteDropped('no_secret'); return; }
     const want = `sha256=${createHmac('sha256', c.app_secret).update(raw ?? Buffer.alloc(0)).digest('hex')}`;
     const got = String(signature ?? '');
-    if (got.length !== want.length || !timingSafeEqual(Buffer.from(got), Buffer.from(want))) throw new ForbiddenException('Bad signature');
+    if (got.length !== want.length || !timingSafeEqual(Buffer.from(got), Buffer.from(want))) { await this.noteDropped('bad_signature'); throw new ForbiddenException('Bad signature'); }
+    const hasMessage = (body?.entry ?? []).some((x: any) => (x.changes ?? []).some((ch: any) => ch.field === 'messages' && ch.value?.messages?.length));
+    await this.db.query(`update meta_config set webhook_last_at=now(), message_last_at=case when $1 then now() else message_last_at end,
+                           webhook_dropped_at=null, webhook_dropped_why=null where id=1`, [hasMessage]).catch(() => undefined);
 
     for (const entry of body?.entry ?? []) {
       for (const ch of entry.changes ?? []) {
@@ -546,6 +609,8 @@ export class MetaController {
   @Get() get() { return this.meta.publicConfig(); }
   @Put() save(@Body() b: any) { return this.meta.saveConfig(b ?? {}); }
   @Post('test') test() { return this.meta.test(); }
+  @Get('receiving') receiving() { return this.meta.receiving(); }
+  @Post('receiving/connect') connectReceiving() { return this.meta.connectReceiving(); }
   @Get('templates') templates() { return this.meta.templates(); }
   @Post('templates/sync') sync() { return this.meta.sync(); }
   @Post('templates/:name/submit') submit(@Param('name') name: string) { return this.meta.submit(name); }
