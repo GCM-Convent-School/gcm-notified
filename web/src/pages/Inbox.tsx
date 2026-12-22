@@ -8,6 +8,7 @@ type Tag = 'useful' | 'not_useful' | null;
 interface ConvRow {
   id: number; channel: 'waha' | 'meta'; number_label: string | null; phone: string; name: string | null; status: 'open' | 'closed'; tag: Tag;
   unread: number; last_at: string | null; last_preview: string | null; last_direction: 'in' | 'out' | null; students: string | null;
+  reply_until: string | null;          // Meta: free text is possible until then
 }
 interface Item {
   type: 'chat' | 'notification'; id: number; created_at: string; body: string;
@@ -22,12 +23,25 @@ interface Thread {
 }
 interface Settings { inbox: { quickReplies: string[] } }
 /** A number parents write to: "m:<Meta phone number id>" or "w:<WAHA number id>". */
-interface InboxNumber { key: string; channel: 'meta' | 'waha'; label: string; phone: string | null; test: boolean; sends: boolean; conversations: number; unread: number; open: number }
+interface InboxNumber { key: string; channel: 'meta' | 'waha'; label: string; phone: string | null; test: boolean; sends: boolean; conversations: number; unread: number; open: number; waiting: number }
 const NUMBER_KEY = 'inbox.number';
 
-const FILTERS = [['open', 'Open'], ['unread', 'Unread'], ['closed', 'Closed'], ['all', 'All']] as const;
+const FILTERS = [['open', 'Open'], ['waiting', 'To answer'], ['unread', 'Unread'], ['closed', 'Closed'], ['all', 'All']] as const;
 const TAGS: Record<'useful' | 'not_useful', [string, string]> = { useful: ['⭐ Useful', 'green'], not_useful: ['Not useful', 'slate'] };
 const TICK: Record<string, string> = { sent: '✓', delivered: '✓✓', read: '✓✓' };
+
+/** The current time, refreshed so countdowns move on their own. */
+function useNow(everyMs = 15_000) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => { const t = setInterval(() => setNow(Date.now()), everyMs); return () => clearInterval(t); }, [everyMs]);
+  return now;
+}
+const HOUR = 3_600_000;
+const leftText = (ms: number, short = false) => {
+  const m = Math.max(1, Math.floor(ms / 60_000)), h = Math.floor(m / 60);
+  return h ? `${h} h${short || !(m % 60) ? '' : ` ${m % 60} min`}` : `${m} min`;
+};
+const leftTone = (ms: number) => (ms <= HOUR ? 'text-red-600' : ms <= 4 * HOUR ? 'text-amber-700' : 'text-slate-500');
 
 /** WhatsApp-style *bold* / _italic_ / ~strike~ and clickable links. */
 function WaText({ text }: { text: string }) {
@@ -58,6 +72,9 @@ export default function Inbox() {
   const list = useLoad(() => number === null ? Promise.resolve(null as unknown as ConvRow[]) : api.get<ConvRow[]>(`/inbox?filter=${filter}&tag=${tag}&number=${shown === 'all' ? '' : encodeURIComponent(shown)}&search=${encodeURIComponent(q)}`),
     [filter, tag, q, shown, number === null], 8000);
   const current = numbers.data?.find((n) => n.key === shown);
+  // The list on screen is the fresher count
+  const waiting = filter === 'waiting' && !q && !tag && list.data ? list.data.length : shown === 'all' ? (numbers.data ?? []).reduce((a, n) => a + n.waiting, 0) : current?.waiting ?? 0;
+  const now = useNow();
   const open = (id: number) => setParams({ c: String(id) });
 
   return (
@@ -80,7 +97,7 @@ export default function Inbox() {
           <input className="input" placeholder="Search name, phone or student" value={search} onChange={(e) => setSearch(e.target.value)} />
           <div className="flex gap-1 rounded-lg bg-slate-100 p-1 text-xs">
             {FILTERS.map(([k, l]) => (
-              <button key={k} onClick={() => setFilter(k)} className={`flex-1 rounded-md px-2 py-1 ${filter === k ? 'bg-white font-semibold shadow-sm' : 'text-slate-600'}`}>{l}</button>))}
+              <button key={k} onClick={() => setFilter(k)} className={`flex-auto whitespace-nowrap rounded-md px-1.5 py-1 ${filter === k ? 'bg-white font-semibold shadow-sm' : 'text-slate-600'}`}>{l}{k === 'waiting' && waiting > 0 && ` ${waiting}`}</button>))}
           </div>
           <select className="input py-1 text-xs" value={tag} onChange={(e) => setTag(e.target.value)} aria-label="Tag">
             <option value="">Any tag</option><option value="useful">⭐ Useful</option><option value="not_useful">Not useful</option><option value="untagged">Untagged</option>
@@ -89,7 +106,8 @@ export default function Inbox() {
         <div className="min-h-0 flex-1 overflow-y-auto">
           {list.error && <p className="p-4 text-sm text-red-600">{list.error}</p>}
           {list.data && !list.data.length && <p className="p-6 text-center text-sm text-slate-500">
-            {current ? <>No conversations here for {current.label}{current.phone ? ` (${current.phone})` : ''}. Messages sent to this number show up in this list.</>
+            {filter === 'waiting' ? 'Nothing to answer. Chats show up here while nobody has replied and a reply is still possible, the first to run out on top.'
+              : current ? <>No conversations here for {current.label}{current.phone ? ` (${current.phone})` : ''}. Messages sent to this number show up in this list.</>
               : 'No conversations here. When parents reply on WhatsApp, they show up in this list.'}
           </p>}
           {list.data?.map((c) => (
@@ -106,13 +124,16 @@ export default function Inbox() {
                 {c.tag && <Badge tone={TAGS[c.tag][1]}>{TAGS[c.tag][0]}</Badge>}
                 {c.unread > 0 && <span className="rounded-full bg-green-600 px-1.5 text-[11px] font-semibold text-white">{c.unread}</span>}
               </div>
-              <div className="mt-0.5 text-[11px] text-slate-400">{c.students && (c.name ?? '')} {c.channel === 'meta' ? `☁️ ${c.number_label ?? 'Meta'}` : `📱 ${c.number_label ?? ''}`}{c.status === 'closed' && ' · closed'}</div>
+              <div className="mt-0.5 text-[11px] text-slate-400">{c.students && (c.name ?? '')} {c.channel === 'meta' ? `☁️ ${c.number_label ?? 'Meta'}` : `📱 ${c.number_label ?? ''}`}{c.status === 'closed' && ' · closed'}
+                {c.reply_until && (Date.parse(c.reply_until) > now
+                  ? <span className={leftTone(Date.parse(c.reply_until) - now)} title={`Free reply until ${fmtDate(c.reply_until)}`}> · ⏳ {leftText(Date.parse(c.reply_until) - now, true)} left</span>
+                  : <span title="More than 24 hours since they wrote: only an approved template can be sent"> · template only</span>)}</div>
             </button>
           ))}
         </div>
       </aside>
       <section className={`${selected ? 'flex' : 'hidden md:flex'} min-w-0 flex-1 flex-col bg-[#efeae2]`}>
-        {selected ? <ThreadView key={selected} id={selected} onBack={() => setParams({})} onChange={list.reload} />
+        {selected ? <ThreadView key={selected} id={selected} onBack={() => setParams({})} onChange={() => { list.reload(); numbers.reload(); }} />
           : <div className="m-auto text-sm text-slate-500">Pick a conversation</div>}
       </section>
     </div>
@@ -128,13 +149,15 @@ function ThreadView({ id, onBack, onChange }: { id: number; onBack: () => void; 
   const [busy, setBusy] = useState(false);
   const [showQuick, setShowQuick] = useState(false);
   const end = useRef<HTMLDivElement>(null);
+  const now = useNow();
   const count = t.data?.items.length ?? 0;
   useEffect(() => { end.current?.scrollIntoView({ block: 'end' }); }, [count]);
   useEffect(() => { onChange(); }, [id]);   // unread cleared
 
   if (!t.data) return <div className="m-auto text-sm text-slate-500">{t.error ?? 'Loading…'}</div>;
   const c = t.data.conversation;
-  const blockedMeta = c.channel === 'meta' && !c.metaWindowOpen;
+  const left = c.reply_until ? Date.parse(c.reply_until) - now : null;
+  const blockedMeta = c.channel === 'meta' && (!c.metaWindowOpen || left === null || left <= 0);
 
   const act = async (fn: () => Promise<unknown>, ok?: string) => {
     setBusy(true);
@@ -186,11 +209,13 @@ function ThreadView({ id, onBack, onChange }: { id: number; onBack: () => void; 
       </div>
 
       <footer className="border-t border-slate-200 bg-white p-2">
-        {blockedMeta ? <TemplateSender id={id} onSent={() => { t.reload(); onChange(); }} />
+        {blockedMeta ? <TemplateSender id={id} closedAt={c.reply_until} draft={text} onSent={() => { t.reload(); onChange(); }} />
           : c.channel === 'waha' && c.number && c.number.status !== 'WORKING'
             ? <p className="px-2 py-3 text-sm text-amber-700">"{c.number.label}" is not connected — reconnect it in <Link to="/numbers" className="underline">Numbers</Link> to reply.</p>
             : (
               <div className="space-y-2">
+                {left !== null && (
+                  <p className={`px-1 text-xs ${leftTone(left)}`}>⏳ <b>{leftText(left)}</b> left to reply freely (until {fmtDate(c.reply_until)}). After that Meta only allows an approved template, until they write again.</p>)}
                 {showQuick && (
                   <div className="flex max-h-40 flex-wrap gap-1.5 overflow-y-auto">
                     {(settings?.inbox.quickReplies ?? []).map((r, i) => (
@@ -254,7 +279,7 @@ function Bubble({ m }: { m: Item }) {
 }
 
 /** Meta, 24 hours after their last message: only an approved template can go out. */
-function TemplateSender({ id, onSent }: { id: number; onSent: () => void }) {
+function TemplateSender({ id, closedAt, draft, onSent }: { id: number; closedAt: string | null; draft: string; onSent: () => void }) {
   const toast = useToast();
   const { data } = useLoad(() => api.get<{ name: string; language: string; params: number | null; body: string | null }[]>('/inbox/templates'), []);
   const [key, setKey] = useState('');
@@ -269,7 +294,10 @@ function TemplateSender({ id, onSent }: { id: number; onSent: () => void }) {
   };
   return (
     <div className="space-y-2 p-1">
-      <p className="text-xs text-amber-800">More than 24 hours since this parent last wrote, so Meta only allows an approved template. Once they reply, you can write freely again.</p>
+      <p className="text-xs text-amber-800">
+        The 24-hour reply time {closedAt ? `ended ${fmtDate(closedAt)}` : 'has ended'}, so Meta only allows an approved template (charged per message). Once they write again, you can reply freely.
+        {draft.trim() && ' Your unsent reply is kept while this chat stays open.'}
+      </p>
       <div className="flex flex-wrap items-center gap-2">
         <select className="input w-64" value={key} onChange={(e) => setKey(e.target.value)}>
           <option value="">{data && !data.length ? 'No approved templates yet' : 'Choose an approved template…'}</option>

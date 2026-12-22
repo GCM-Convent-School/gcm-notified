@@ -1,7 +1,7 @@
 import '../common/__fixtures__/test-env';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chooseAutoReply, fromMeta, fromWaha, inOfficeHours, metaWindowOpen, preview } from './inbox';
+import { chooseAutoReply, fromMeta, fromWaha, inOfficeHours, metaWindowOpen, preview, replyUntil } from './inbox';
 import { cleanInbox } from '../settings/settings.service';
 
 const at = (iso: string) => new Date(iso);   // UTC; app timezone is Asia/Kolkata (+05:30)
@@ -60,6 +60,11 @@ test('Meta 24-hour window', () => {
   assert.equal(metaWindowOpen(at('2026-12-13T13:00:00Z'), now), true);
   assert.equal(metaWindowOpen(at('2026-12-13T11:00:00Z'), now), false);
   assert.equal(metaWindowOpen(null, now), false);
+  assert.equal(replyUntil('meta', at('2026-12-13T13:00:00Z'))?.toISOString(), '2026-12-14T13:00:00.000Z');
+  assert.equal(replyUntil('waha', at('2026-12-13T13:00:00Z')), null);
+  // The clock starts when they sent it, not when Meta delivered it to us
+  assert.equal(fromMeta({ id: 'w9', type: 'text', timestamp: '1797163200', text: { body: 'hi' } }).at?.toISOString(), '2026-12-13T12:00:00.000Z');
+  assert.equal(fromMeta({ id: 'w9', type: 'text', text: { body: 'hi' } }).at, null);
 });
 
 test('inbox settings are cleaned', () => {

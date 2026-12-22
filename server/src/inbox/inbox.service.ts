@@ -13,7 +13,7 @@ import { mediaDir, MediaRow } from '../media/media.controller';
 import { maskPhone, phoneFromChatId } from '../common/phone';
 import { templateParams, fillTemplate } from '../api/public-api';
 import { filledLength, MAX_BODY } from '../meta/templates';
-import { chooseAutoReply, fromMeta, fromWaha, Incoming, Kind, metaWindowOpen, preview } from './inbox';
+import { chooseAutoReply, fromMeta, fromWaha, Incoming, Kind, metaWindowOpen, preview, replyUntil } from './inbox';
 
 const MAX_MEDIA = 16 * 1024 * 1024;
 const EXT: Record<string, string> = {
@@ -22,6 +22,15 @@ const EXT: Record<string, string> = {
 const RANK: Record<string, number> = { sent: 2, delivered: 3, read: 4 };
 /** Which of our numbers a conversation (alias c) came in on: "m:<Meta phone number id>" or "w:<WAHA number id>". Old Meta chats have no id: the sending number. */
 const NUMBER_KEY = `(case when c.channel = 'meta' then 'm:' || coalesce(c.meta_phone_id, (select phone_number_id from meta_config where id=1)) else 'w:' || c.number_id end)`;
+
+/**
+ * Still worth answering: open, nobody has replied since their last message (automatic answers don't count), they did not
+ * just say STOP, and a free-text reply is still possible (Meta: within 24 hours of their message).
+ */
+const WAITING = `(c.status = 'open' and (c.channel <> 'meta' or c.last_in_at > now() - interval '24 hours')
+  and (select max(id) from chat_messages where conversation_id = c.id and direction = 'in')
+    > coalesce((select max(id) from chat_messages where conversation_id = c.id and direction = 'out' and sent_by is distinct from 'auto' and status is distinct from 'failed'), 0)
+  and not exists (select 1 from opt_outs o where o.phone = c.phone and o.created_at >= c.last_in_at - interval '1 minute'))`;
 
 interface Conv {
   id: number; channel: 'waha' | 'meta'; number_id: number | null; phone: string; chat_id: string; name: string | null;
@@ -92,12 +101,12 @@ export class InboxService implements OnModuleInit {
     const mediaId = m.media ? await this.saveIncomingMedia(channel, m).catch((e) => { this.log.warn(`Media not saved: ${(e as Error).message}`); return null; }) : null;
     const conv = (await this.db.one<Conv>(
       `insert into conversations(channel, number_id, phone, chat_id, name, last_at, last_in_at, last_preview, last_direction, unread, status, meta_phone_id)
-       values ($1,$2,$3,$4,$5,now(),now(),$6,'in',1,'open',$7)
+       values ($1,$2,$3,$4,$5,now(),least(now(), coalesce($8::timestamptz, now())),$6,'in',1,'open',$7)
        on conflict (channel, coalesce(number_id, 0), coalesce(meta_phone_id, ''), phone) do update set
-         chat_id=excluded.chat_id, name=coalesce(excluded.name, conversations.name), last_at=now(), last_in_at=now(),
+         chat_id=excluded.chat_id, name=coalesce(excluded.name, conversations.name), last_at=now(), last_in_at=greatest(conversations.last_in_at, excluded.last_in_at),
          last_preview=excluded.last_preview, last_direction='in', unread=conversations.unread + 1, status='open'
        returning *`,
-      [channel, numberId, phone, chatId, m.name, preview(m.kind, m.body), metaPhoneId]))!;
+      [channel, numberId, phone, chatId, m.name, preview(m.kind, m.body), metaPhoneId, m.at ?? null]))!;
     const ins = await this.db.one<{ id: number }>(
       `insert into chat_messages(conversation_id, direction, kind, body, media_id, wa_id, reply_to_wa_id, reply_to_body)
        values ($1,'in',$2,$3,$4,$5,$6,$7) on conflict do nothing returning id`,
@@ -249,15 +258,16 @@ export class InboxService implements OnModuleInit {
    * then the WAHA numbers, each with how many conversations and unread ones it has. A key is "m:<phone number id>" or "w:<id>".
    */
   async numbers() {
-    const counts = new Map((await this.db.query<{ key: string; conversations: number; unread: number; open: number }>(
-      `select ${NUMBER_KEY} as key, count(*)::int conversations, count(*) filter (where c.unread > 0)::int unread, count(*) filter (where c.status='open')::int open
+    const counts = new Map((await this.db.query<{ key: string; conversations: number; unread: number; open: number; waiting: number }>(
+      `select ${NUMBER_KEY} as key, count(*)::int conversations, count(*) filter (where c.unread > 0)::int unread, count(*) filter (where c.status='open')::int open,
+              count(*) filter (where ${WAITING})::int waiting
        from conversations c group by 1`)).map((r) => [r.key, r]));
     const meta = await this.db.query<{ phone_number_id: string; display_phone: string | null; verified_name: string | null; test_number: boolean; sends: boolean; seen_in_account: boolean }>(
       `select n.phone_number_id, n.display_phone, n.verified_name, n.test_number, n.seen_in_account,
               n.phone_number_id = (select phone_number_id from meta_config where id=1) as sends
        from meta_numbers n order by 6 desc, n.test_number desc, n.display_phone`);
     const waha = await this.db.query<{ id: number; label: string; phone: string | null; status: string }>('select id, label, phone, status from wa_numbers order by id');
-    const zero = { conversations: 0, unread: 0, open: 0 };
+    const zero = { conversations: 0, unread: 0, open: 0, waiting: 0 };
     return [
       ...meta.filter((n) => n.seen_in_account || counts.has(`m:${n.phone_number_id}`)).map((n) => ({
         key: `m:${n.phone_number_id}`, channel: 'meta', label: n.verified_name || 'Meta Cloud API', phone: n.display_phone, test: n.test_number, sends: n.sends,
@@ -268,24 +278,25 @@ export class InboxService implements OnModuleInit {
   }
 
   async list(q: { filter?: string; search?: string; tag?: string; number?: string }) {
-    const filter = ['open', 'closed', 'unread', 'all'].includes(String(q.filter)) ? q.filter : 'open';
+    const filter = ['open', 'closed', 'unread', 'waiting', 'all'].includes(String(q.filter)) ? q.filter : 'open';
     const number = /^(m:[\w.-]+|w:\d+)$/.test(String(q.number ?? '')) ? String(q.number) : '';
     const search = String(q.search ?? '').trim();
     const digits = search.replace(/\D/g, '');
-    return this.db.query(
+    const rows = await this.db.query<{ channel: 'waha' | 'meta'; last_in_at: Date | null }>(
       `select c.id, c.channel, c.number_id, coalesce(n.label, mn.display_phone) as number_label, c.phone, c.name, c.status, c.tag, c.unread, c.last_at, c.last_in_at,
               c.last_preview, c.last_direction,
               (select string_agg(distinct s.student_name || coalesce(' (' || s.section || ')', ''), ', ')
                  from students s where s.active and c.phone in (s.father_phone, s.mother_phone, s.student_phone)) as students
        from conversations c left join wa_numbers n on n.id = c.number_id
             left join meta_numbers mn on mn.phone_number_id = coalesce(c.meta_phone_id, (select phone_number_id from meta_config where id=1))
-       where ($1 = 'all' or ($1 = 'unread' and c.unread > 0) or c.status = $1)
+       where ($1 = 'all' or ($1 = 'unread' and c.unread > 0) or ($1 = 'waiting' and ${WAITING}) or c.status = $1)
          and ($2 = '' or c.name ilike '%' || $2 || '%' or ($3 <> '' and c.phone like '%' || $3 || '%')
               or exists (select 1 from students s where c.phone in (s.father_phone, s.mother_phone, s.student_phone) and s.student_name ilike '%' || $2 || '%'))
          and ($4 = '' or ($4 = 'untagged' and c.tag is null) or c.tag = $4)
          and ($5 = '' or ${NUMBER_KEY} = $5)
-       order by c.last_at desc nulls last limit 300`,
+       order by case when $1 = 'waiting' and c.channel = 'meta' then c.last_in_at end asc nulls last, c.last_at desc nulls last limit 300`,   // waiting: the first to run out on top
       [filter, search, digits.length >= 4 ? digits : '', ['useful', 'not_useful', 'untagged'].includes(String(q.tag)) ? q.tag : '', number]);
+    return rows.map((r) => ({ ...r, reply_until: replyUntil(r.channel, r.last_in_at) }));
   }
 
   /** One conversation: who it is, and the chat merged with the notifications we sent them (so a reply shows what it answers). */
@@ -313,7 +324,7 @@ export class InboxService implements OnModuleInit {
       ...sent.map((m: any) => ({ type: 'notification', ...m })),
     ].sort((a: any, b: any) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
     return {
-      conversation: { ...c, unread: 0, number, metaWindowOpen: c.channel === 'meta' ? metaWindowOpen(c.last_in_at) : null, optedOutAt: opted?.created_at ?? null },
+      conversation: { ...c, unread: 0, number, metaWindowOpen: c.channel === 'meta' ? metaWindowOpen(c.last_in_at) : null, reply_until: replyUntil(c.channel, c.last_in_at), optedOutAt: opted?.created_at ?? null },
       students, items,
     };
   }

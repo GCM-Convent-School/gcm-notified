@@ -12,6 +12,7 @@ export interface Incoming {
   replyTo: string | null;              // id of the message they answered
   media: { url?: string; id?: string; mimetype?: string; filename?: string } | null;
   name: string | null;                 // their WhatsApp profile name
+  at?: Date | null;                    // when they sent it (Meta); a delivery can come much later than that
 }
 
 const kindOf = (mimetype?: string | null): Kind => {
@@ -45,7 +46,8 @@ export function fromWaha(p: any): Incoming {
 /** One entry of a Meta webhook's `value.messages`, with the sender's name from `value.contacts`. */
 export function fromMeta(m: any, contacts: any[] = []): Incoming {
   const name = contacts.find((c) => c?.wa_id === m?.from)?.profile?.name ?? null;
-  const base = { waId: m?.id ? String(m.id) : null, replyTo: m?.context?.id ? String(m.context.id) : null, name };
+  const secs = Number(m?.timestamp);
+  const base = { waId: m?.id ? String(m.id) : null, replyTo: m?.context?.id ? String(m.context.id) : null, name, at: secs > 0 ? new Date(secs * 1000) : null };
   const t = String(m?.type ?? '');
   if (t === 'text') return { ...base, kind: 'text', body: String(m.text?.body ?? ''), media: null };
   if (['image', 'video', 'audio', 'document', 'sticker'].includes(t)) {
@@ -97,4 +99,7 @@ export function chooseAutoReply(s: InboxSettings, text: string, lastAuto: Date |
 }
 
 /** Meta lets the school send free text only within 24 hours of the person's last message. */
-export const metaWindowOpen = (lastIn: Date | null, now = new Date()) => !!lastIn && now.getTime() - lastIn.getTime() < 24 * 3_600_000;
+export const META_WINDOW_MS = 24 * 3_600_000;
+export const metaWindowOpen = (lastIn: Date | null, now = new Date()) => !!lastIn && now.getTime() - lastIn.getTime() < META_WINDOW_MS;
+/** Until when a free-text reply is possible; null on WAHA, where there is no limit. */
+export const replyUntil = (channel: 'waha' | 'meta', lastIn: Date | null) => (channel === 'meta' && lastIn ? new Date(lastIn.getTime() + META_WINDOW_MS) : null);
